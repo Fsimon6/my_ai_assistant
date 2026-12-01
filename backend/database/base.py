@@ -4,11 +4,11 @@
 """
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker, Session
-from sqlalchemy.ext.declarative import declarative_base
 from typing import Generator
 import os
 
 from backend.config import Config
+from backend.database.orm_base import Base
 
 settings = Config()
 
@@ -59,9 +59,6 @@ if DATABASE_URL.startswith('sqlite'):
 
 # 创建会话工厂
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
-# 声明基类
-Base = declarative_base()
 
 def get_db() -> Generator[Session, None, None]:
     """

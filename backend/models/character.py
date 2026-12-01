@@ -5,7 +5,7 @@ AI角色数据库模型
 from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, JSON, ForeignKey
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
-from backend.database.base import Base
+from backend.database.orm_base import Base
 
 class AICharacter(Base):
     """AI角色数据库模型"""

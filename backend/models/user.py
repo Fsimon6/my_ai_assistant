@@ -6,7 +6,7 @@ from fastapi.openapi.models import Schema
 from sqlalchemy import Column, Integer, String, DateTime, Boolean, ForeignKey
 from sqlalchemy.sql import func
 from datetime import datetime
-from backend.database.base import Base
+from backend.database.orm_base import Base
 
 class User(Base):
     """用户模型"""

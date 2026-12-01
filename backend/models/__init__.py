@@ -9,4 +9,4 @@ from backend.models.character import AICharacter, Conversation, Text
 __all__ = ['User', 'UserSession', 'AICharacter', 'Conversation', 'Text']
 
 # 自动导入所有模型，确保Alembic能发现
-from backend.database.base import Base
+from backend.database.orm_base import Base
