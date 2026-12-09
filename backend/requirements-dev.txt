@@ -9,9 +9,11 @@ pytest-cov
 pytest-mock
 # 测试代码（tests/fixtures/test_users.py 等）直接 import jwt
 PyJWT
-# fastapi 0.104.1 的 starlette TestClient 使用 httpx.Client(app=...)，
-# httpx>=0.28 移除了 app= 参数，故锁定 <0.28 以兼容现有测试
-httpx<0.28
+# Starlette 0.48.0 TestClient uses httpx.Client with a transport; the old
+# FastAPI 0.104.1 / httpx<0.28 app= compatibility restriction is obsolete.
+# Current C1 candidate resolves Starlette 0.48.0 with HTTPX 0.28.1.
+# Keep HTTPX within Starlette 0.48.0's declared full-extra range.
+httpx>=0.27.0,<0.29.0
 
 # --- 代码质量 / 开发工具 ---
 black
