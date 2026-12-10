@@ -20,7 +20,6 @@ black
 isort
 flake8
 mypy
-# 由原 pyproject dev extras 迁入
 pre-commit>=3.0.0
 watchfiles>=0.21.0
 
