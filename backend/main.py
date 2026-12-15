@@ -9,9 +9,10 @@ import json
 import asyncio
 import logging
 
-# 按 Conversation 的进程内 asyncio 锁：串行化同一对话的并发流式请求，避免历史交错/串线。
-# 说明边界：该锁仅在单进程（单 uvicorn worker）内有效；多 worker 部署需改用 DB/Redis 锁。
-conv_locks: dict = {}
+from backend.services.conversation_service import (
+    conv_locks, get_conversation_lock, get_conversation_pair_generation,
+    get_conversation_pair_lock,
+)
 from datetime import datetime
 from contextlib import asynccontextmanager
 
@@ -252,9 +253,17 @@ async def speak_to_character_stream(
     if character is None:
         raise HTTPException(status_code=404, detail='角色不存在或已被删除')
 
+    # 必须在 endpoint handler admission 阶段捕获；不能延迟到惰性 async generator 内部。
+    admitted_pair_generation = get_conversation_pair_generation(
+        current_user.id, character.id)
+
     async def generate():
         full_response = ''
         lock = None
+        lock_acquired = False
+        pair_lock = None
+        pair_lock_acquired = False
+        pair_generation = admitted_pair_generation
         conv_id = None
         user_message_id = None
         assistant_saved = False
@@ -337,13 +346,41 @@ async def speak_to_character_stream(
                 conv_id = regenerate_target['conversation_id']
 
             if character is not None and cid_int is not None:
+                # 生命周期锁覆盖“Conversation 创建前”的窗口；Clear 必须获取同一把锁。
+                # pair_generation 已在 endpoint admission 捕获，此处不得重新捕获。
+                pair_lock = get_conversation_pair_lock(current_user.id, character.id)
+                await pair_lock.acquire()
+                pair_lock_acquired = True
+
+                # 等待锁期间如果发生 Clear，旧请求不得创建/写入新 Conversation。
+                if pair_generation != get_conversation_pair_generation(
+                        current_user.id, character.id):
+                    yield json.dumps({
+                        'type': 'error',
+                        'error': '对话已被清空，请重新发送',
+                        'timestamp': datetime.now().isoformat(),
+                    }) + '\n'
+                    return
+
                 if conv_id is None:
                     conv_id = conversation_service.get_or_create_conversation_id(
                         current_user.id, cid_int
                     )
                 # 同一对话的并发流式串行化：避免 user/assistant 历史交错或上下文串线
-                lock = conv_locks.setdefault(conv_id, asyncio.Lock())
+                lock = get_conversation_lock(conv_id)
                 await lock.acquire()
+                lock_acquired = True
+
+                # Clear 与本流使用同一 pair lock；若旧流在等待期间被 Clear 删除，
+                # 不得继续写入旧 Conversation，也不得自动迁移到 Clear 后的新 Conversation。
+                if not conversation_service.conversation_exists(
+                        conv_id, current_user.id, cid_int):
+                    yield json.dumps({
+                        'type': 'error',
+                        'error': '对话已被清空，请重新发送',
+                        'timestamp': datetime.now().isoformat(),
+                    }) + '\n'
+                    return
 
                 if regenerate_target is not None:
                     # regenerate：原 user 已存在，上下文截止到目标 user 之前。
@@ -438,11 +475,20 @@ async def speak_to_character_stream(
             _mark_failed()
             raise
         finally:
-            if lock is not None:
+            if lock_acquired and lock is not None:
                 try:
                     lock.release()
                 except Exception:
                     pass
+                finally:
+                    lock_acquired = False
+            if pair_lock_acquired and pair_lock is not None:
+                try:
+                    pair_lock.release()
+                except Exception:
+                    pass
+                finally:
+                    pair_lock_acquired = False
 
     return StreamingResponse(
         generate(),

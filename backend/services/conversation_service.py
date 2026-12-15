@@ -23,10 +23,48 @@
   由调用方通过 get_history(exclude_sources=[SOURCE_EXCEL]) 丢弃。
   历史遗留消息 meta_info 为空 → 视为「无来源标记」，永不被排除（向后兼容）。
 """
-from typing import List, Dict, Optional
+import asyncio
+from typing import List, Dict, Optional, Tuple
 
 from backend.database.base import SessionLocal
 from backend.models.character import Conversation, Text
+
+# 单进程内按 Conversation 的异步锁（保留既有 main.conv_locks 名称/语义）。
+# 说明边界：仅在单进程内有效；多 worker 部署仍需 DB/Redis 级互斥。
+conv_locks: Dict[int, asyncio.Lock] = {}
+# 按 (user_id, character_id) 的生命周期锁：覆盖“尚未创建 Conversation”的窗口，
+# 并让普通 Chat 与 Clear 使用同一把锁，避免 Clear 在活动生成期间删除对话。
+_conversation_pair_locks: Dict[Tuple[int, int], asyncio.Lock] = {}
+# Clear 成功一次就递增；旧请求若在等待锁期间跨过 Clear，必须拒绝继续执行。
+_conversation_pair_generations: Dict[Tuple[int, int], int] = {}
+
+
+def get_conversation_lock(conversation_id: int) -> asyncio.Lock:
+    lock = conv_locks.get(conversation_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        conv_locks[conversation_id] = lock
+    return lock
+
+
+def get_conversation_pair_lock(user_id: int, character_id: int) -> asyncio.Lock:
+    key = (int(user_id), int(character_id))
+    lock = _conversation_pair_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _conversation_pair_locks[key] = lock
+    return lock
+
+
+def get_conversation_pair_generation(user_id: int, character_id: int) -> int:
+    return _conversation_pair_generations.get((int(user_id), int(character_id)), 0)
+
+
+def bump_conversation_pair_generation(user_id: int, character_id: int) -> int:
+    key = (int(user_id), int(character_id))
+    generation = _conversation_pair_generations.get(key, 0) + 1
+    _conversation_pair_generations[key] = generation
+    return generation
 
 # 消息来源标记：写入 texts.meta_info['source']，用于按能力隔离 LLM 上下文
 SOURCE_CHAT = 'chat'      # 普通角色聊天
@@ -72,6 +110,23 @@ class ConversationService:
                 Conversation.character_id == character_id,
             ).first()
             return conv.id if conv else None
+        finally:
+            db.close()
+
+    def conversation_exists(
+            self, conversation_id: int, user_id: int, character_id: int) -> bool:
+        """确认 Conversation 仍存在且仍属于当前 (user, character)。
+
+        用于活动流在取得生命周期锁后，拒绝已 Clear 的旧 Conversation；
+        不把旧请求自动迁移到 Clear 后新建的 Conversation。
+        """
+        db = SessionLocal()
+        try:
+            return db.query(Conversation.id).filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.character_id == character_id,
+            ).first() is not None
         finally:
             db.close()
 

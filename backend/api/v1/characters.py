@@ -8,7 +8,12 @@ from requests import Session
 from backend.database.base import get_db
 from backend.utils.auth import get_current_active_user
 from backend.services.character_service import character_service
-from backend.services.conversation_service import conversation_service
+from backend.services.conversation_service import (
+    bump_conversation_pair_generation,
+    conversation_service,
+    get_conversation_lock,
+    get_conversation_pair_lock,
+)
 from backend.schemas.character import (
     CharacterCreate,
     CharacterUpdate,
@@ -326,6 +331,19 @@ async def clear_character_conversation(
     if character is None:
         raise HTTPException(status_code=404, detail='角色不存在')
 
-    conversation_service.clear_conversation(current_user.id, character.id)
+    # 与普通 Chat 的生成生命周期使用同一 pair lock；Clear 必须等待活动生成结束。
+    pair_lock = get_conversation_pair_lock(current_user.id, character.id)
+    async with pair_lock:
+        conv_id = conversation_service.get_existing_conversation_id(
+            current_user.id, character.id)
+        if conv_id is None:
+            conversation_service.clear_conversation(current_user.id, character.id)
+        else:
+            async with get_conversation_lock(conv_id):
+                conversation_service.clear_conversation(
+                    current_user.id, character.id)
+        # Clear 成功后推进生命周期代号；任何在 Clear 前开始但尚未执行完成的旧请求
+        # 必须拒绝，不得在 Clear 后创建/写入新 Conversation。
+        bump_conversation_pair_generation(current_user.id, character.id)
 
     return api_response.success(data=None, text='对话已清空')

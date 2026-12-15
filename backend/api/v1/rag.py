@@ -15,6 +15,8 @@ from backend.config.settings import settings
 from backend.services.rag_service import get_rag_service
 from backend.services.conversation_service import (
     conversation_service, SOURCE_RAG, SOURCE_EXCEL,
+    get_conversation_lock, get_conversation_pair_generation,
+    get_conversation_pair_lock,
 )
 from backend.services.document_service import save_uploaded_file
 from backend.excel import store as excel_store
@@ -331,6 +333,18 @@ async def query_with_history(
             char_model = character.model
             char_api_key = character.api_key
 
+        # 在 endpoint admission 捕获生命周期代号；generator 只能使用该值。
+        admitted_character_id = None
+        admitted_pair_generation = None
+        if req.character_id:
+            try:
+                admitted_character_id = int(req.character_id)
+            except (TypeError, ValueError):
+                admitted_character_id = None
+            if admitted_character_id is not None:
+                admitted_pair_generation = get_conversation_pair_generation(
+                    current_user.id, admitted_character_id)
+
         # ===== 对话历史持久化（与 main.py:/speak/stream 同一策略）=====
         # character_id 缺失时 conv_id 为 None → 全部跳过，保持旧行为（向后兼容）。
         # 失败时只标记当前 user 消息 failed，不写 assistant 失败占位。
@@ -360,14 +374,16 @@ async def query_with_history(
                 raise HTTPException(status_code=400, detail='regenerate 目标消息无效或不属于当前会话')
             conv_id = regenerate_target['conversation_id']
         else:
-            conv_id = _resolve_rag_conversation_id(req.character_id, current_user.id)
+            # streaming 时延迟到 generator 取得 pair lock 并通过 generation guard 后再解析/创建。
+            conv_id = None if req.stream else _resolve_rag_conversation_id(
+                req.character_id, current_user.id)
         effective_model = char_model if (char_model and char_api_key) else settings.LLM_MODEL
 
         # 有 character_id 时以服务端历史为权威，排除 failed 与 Excel 工具轮次；
         # 无 character_id 时保持旧行为，使用调用方传入 history。
-        # regenerate 时截止到目标 user 之前，排除目标 user/assistant 及未来消息。
+        # streaming 的 Conversation 历史在 generator 取得锁后再读取；non-stream 保持原行为。
         history_for_rag = req.history
-        if conv_id is not None:
+        if conv_id is not None and not req.stream:
             try:
                 if regenerate_target is not None:
                     history_for_rag = conversation_service.get_history(
@@ -414,93 +430,158 @@ async def query_with_history(
 
         if req.stream:
             async def generate():
+                nonlocal conv_id
                 full_response = ''
                 sources = []
                 error = {}
                 assistant_saved = False
-                if regenerate_target is not None:
-                    user_message_id = None
-                    query_text = regenerate_target['user_content']
-                else:
-                    user_result = _persist_message('user', req.query)
-                    if user_result.status is PersistStatus.FAILED:
-                        yield _error_event('保存用户消息失败')
-                        return
-                    user_message_id = user_result.message_id
-                    query_text = req.query
+                user_message_id = None
+                pair_lock = None
+                pair_lock_acquired = False
+                conv_lock = None
+                conv_lock_acquired = False
+                stream_history = history_for_rag
+
                 try:
-                    async for chunk in rag_service.query_with_history(
-                        query=query_text,
-                        history=history_for_rag,
-                        context_count=req.context_count,
-                        user_id=current_user.id,
-                        model=char_model,
-                        api_key=char_api_key,
-                        document_id=req.document_id,
-                        sources_out=sources,
-                        error_out=error,
-                    ):
-                        full_response += chunk
-                        yield json.dumps({
-                            'type': 'chunk',
-                            'content': chunk,
-                            'timestamp': datetime.now().isoformat()
-                        }) + '\n'
+                    if admitted_pair_generation is not None:
+                        pair_lock = get_conversation_pair_lock(
+                            current_user.id, admitted_character_id)
+                        await pair_lock.acquire()
+                        pair_lock_acquired = True
 
-                    if error:
-                        _mark_failed(user_message_id, assistant_saved)
-                        yield json.dumps({
-                            'type': 'error',
-                            'error': error.get('error') or 'RAG 查询失败',
-                            'timestamp': datetime.now().isoformat()
-                        }) + '\n'
-                        return
+                        # 必须使用 endpoint admission 捕获值，不得在 generator 内重新读取。
+                        if admitted_pair_generation != get_conversation_pair_generation(
+                                current_user.id, admitted_character_id):
+                            yield _error_event('对话已被清空，请重新发送')
+                            return
 
-                    # 流式完整结束后写一次 AI 回复（不按 chunk 写库）。
-                    # regenerate：只更新原 assistant；首次：INSERT 新 assistant。
+                        # 通过 generation guard 后才允许解析/创建 Conversation。
+                        if conv_id is None:
+                            conv_id = _resolve_rag_conversation_id(
+                                req.character_id, current_user.id)
+
+                        if conv_id is not None and admitted_character_id is not None:
+                            conv_lock = get_conversation_lock(conv_id)
+                            await conv_lock.acquire()
+                            conv_lock_acquired = True
+
+                            if not conversation_service.conversation_exists(
+                                    conv_id, current_user.id, admitted_character_id):
+                                yield _error_event('对话已被清空，请重新发送')
+                                return
+
+                            try:
+                                if regenerate_target is not None:
+                                    stream_history = conversation_service.get_history(
+                                        conv_id,
+                                        exclude_sources=[SOURCE_EXCEL],
+                                        before_message_id=regenerate_target['user_id'],
+                                    )
+                                else:
+                                    stream_history = conversation_service.get_history(
+                                        conv_id, exclude_sources=[SOURCE_EXCEL])
+                            except Exception as he:
+                                logger.warning('读取 RAG 服务端历史失败，使用空历史：%s', he)
+                                stream_history = []
+
                     if regenerate_target is not None:
-                        if not full_response:
-                            yield _error_event('重新生成结果为空')
-                            return
-                        try:
-                            replaced = conversation_service.replace_assistant_message(
-                                current_user.id,
-                                character_id_int,
-                                regenerate_target['user_id'],
-                                regenerate_target['assistant_id'],
-                                SOURCE_RAG,
-                                regenerate_target['assistant_content'],
-                                full_response,
-                                effective_model,
-                            )
-                        except Exception as replace_error:
-                            logger.warning('更新 RAG regenerate 原助手消息失败：%s', replace_error)
-                            yield _error_event('更新原助手消息失败')
-                            return
-                        if not replaced:
-                            yield _error_event('更新原助手消息失败或目标已变更')
-                            return
-                        assistant_saved = True
+                        query_text = regenerate_target['user_content']
                     else:
-                        # 只有真实 SAVED 才能设置 assistant_saved 并发送 complete。
-                        assistant_result = _persist_message('assistant', full_response)
-                        if assistant_result.status is PersistStatus.FAILED:
-                            _mark_failed(user_message_id, assistant_saved)
-                            yield _error_event('保存助手消息失败')
+                        user_result = _persist_message('user', req.query)
+                        if user_result.status is PersistStatus.FAILED:
+                            yield _error_event('保存用户消息失败')
                             return
-                        assistant_saved = assistant_result.status is PersistStatus.SAVED
+                        user_message_id = user_result.message_id
+                        query_text = req.query
 
-                    # 与普通 Chat 流式协议保持一致：末尾补 complete 帧（携带完整内容）
-                    yield json.dumps({
-                        'type': 'complete',
-                        'content': full_response,
-                        'sources': sources,
-                        'timestamp': datetime.now().isoformat()
-                    }) + '\n'
-                except (asyncio.CancelledError, GeneratorExit):
-                    # 只处理取消/生成器关闭；不把 KeyboardInterrupt/SystemExit 当作请求失败。
-                    _mark_failed(user_message_id, assistant_saved)
-                    raise
+                    try:
+                        async for chunk in rag_service.query_with_history(
+                            query=query_text,
+                            history=stream_history,
+                            context_count=req.context_count,
+                            user_id=current_user.id,
+                            model=char_model,
+                            api_key=char_api_key,
+                            document_id=req.document_id,
+                            sources_out=sources,
+                            error_out=error,
+                        ):
+                            full_response += chunk
+                            yield json.dumps({
+                                'type': 'chunk',
+                                'content': chunk,
+                                'timestamp': datetime.now().isoformat()
+                            }) + '\n'
+
+                        if error:
+                            _mark_failed(user_message_id, assistant_saved)
+                            yield json.dumps({
+                                'type': 'error',
+                                'error': error.get('error') or 'RAG 查询失败',
+                                'timestamp': datetime.now().isoformat()
+                            }) + '\n'
+                            return
+
+                        # 流式完整结束后写一次 AI 回复（不按 chunk 写库）。
+                        # regenerate：只更新原 assistant；首次：INSERT 新 assistant。
+                        if regenerate_target is not None:
+                            if not full_response:
+                                yield _error_event('重新生成结果为空')
+                                return
+                            try:
+                                replaced = conversation_service.replace_assistant_message(
+                                    current_user.id,
+                                    character_id_int,
+                                    regenerate_target['user_id'],
+                                    regenerate_target['assistant_id'],
+                                    SOURCE_RAG,
+                                    regenerate_target['assistant_content'],
+                                    full_response,
+                                    effective_model,
+                                )
+                            except Exception as replace_error:
+                                logger.warning('更新 RAG regenerate 原助手消息失败：%s', replace_error)
+                                yield _error_event('更新原助手消息失败')
+                                return
+                            if not replaced:
+                                yield _error_event('更新原助手消息失败或目标已变更')
+                                return
+                            assistant_saved = True
+                        else:
+                            # 只有真实 SAVED 才能设置 assistant_saved 并发送 complete。
+                            assistant_result = _persist_message('assistant', full_response)
+                            if assistant_result.status is PersistStatus.FAILED:
+                                _mark_failed(user_message_id, assistant_saved)
+                                yield _error_event('保存助手消息失败')
+                                return
+                            assistant_saved = assistant_result.status is PersistStatus.SAVED
+
+                        # 与普通 Chat 流式协议保持一致：末尾补 complete 帧（携带完整内容）
+                        yield json.dumps({
+                            'type': 'complete',
+                            'content': full_response,
+                            'sources': sources,
+                            'timestamp': datetime.now().isoformat()
+                        }) + '\n'
+                    except (asyncio.CancelledError, GeneratorExit):
+                        # 只处理取消/生成器关闭；不把 KeyboardInterrupt/SystemExit 当作请求失败。
+                        _mark_failed(user_message_id, assistant_saved)
+                        raise
+                finally:
+                    if conv_lock_acquired and conv_lock is not None:
+                        try:
+                            conv_lock.release()
+                        except Exception:
+                            pass
+                        finally:
+                            conv_lock_acquired = False
+                    if pair_lock_acquired and pair_lock is not None:
+                        try:
+                            pair_lock.release()
+                        except Exception:
+                            pass
+                        finally:
+                            pair_lock_acquired = False
 
             return StreamingResponse(
                 generate(),
