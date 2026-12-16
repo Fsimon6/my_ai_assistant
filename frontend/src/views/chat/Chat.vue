@@ -1612,9 +1612,19 @@ const sendExcelQueryMessage = async (
     inputMessage.value = ''
     scrollToBottom()
 
-    const res: ExcelNlQueryResult = await ragApi.nlQueryExcel(message, characterId.value, excelSessionId.value)
+    const res: ExcelNlQueryResult & { stale?: boolean } =
+      await ragApi.nlQueryExcel(message, characterId.value, excelSessionId.value)
 
     if (!canUpdateRequest(requestToken)) return
+
+    // 只忽略后端明确标记为 stale 的响应；真实错误仍走原错误分支。
+    if (res.stale === true) {
+      const aiStillOurs = aiIndex >= 0 && messages.value[aiIndex] === aiMessage
+      const userStillOurs = userIndex >= 0 && messages.value[userIndex] === userMessage
+      if (aiStillOurs) messages.value.splice(aiIndex, 1)
+      if (userStillOurs) messages.value.splice(userIndex, 1)
+      return
+    }
 
     if (res.status === 'not_excel') {
       // 不是表格查询：回收本轮占位，透明回退到原有链路（保持普通文档问答不受影响）。

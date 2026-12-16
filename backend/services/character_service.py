@@ -7,7 +7,7 @@ AI角色服务层
 - core.character.AICharacter 仅用于 legacy 规则型 mock 端点（speak / stats / batch_speak），
   不作为持久化存储对象
 """
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Sequence
 from datetime import datetime
 
 from backend.database.base import SessionLocal
@@ -142,33 +142,44 @@ class CharacterService:
             db.close()
 
     def delete_character(
-            self, character_id: str, user_id: Optional[int] = None
+            self, character_id: str, user_id: int,
+            conversation_ids: Sequence[int]
     ) -> Dict:
-        """删除角色（真实从数据库删除）"""
+        """删除角色及其锁定范围内的 Conversation/Text。
+
+        conversation_ids 是调用方取得锁的删除边界；空集合仍删除 Character 本身。
+        """
+        if user_id is None:
+            return {'success': False, 'error': '缺少用户归属，拒绝删除角色'}
         cid = self._to_int_id(character_id)
         if cid is None:
             return {'success': False, 'error': '角色不存在'}
         db = self._session()
         try:
+            target_ids = sorted({int(conv_id) for conv_id in conversation_ids})
             query = db.query(DBAICharacter).filter(DBAICharacter.id == cid)
-            if user_id is not None:
-                query = query.filter(DBAICharacter.user_id == user_id)
+            query = query.filter(DBAICharacter.user_id == user_id)
             character = query.first()
             if character is None:
                 return {'success': False, 'error': '角色不存在'}
 
-            # 级联删除该角色的全部对话与消息（按 user_id + character_id，防误删他人数据）
-            conv_query = db.query(Conversation).filter(Conversation.character_id == cid)
-            if user_id is not None:
-                conv_query = conv_query.filter(Conversation.user_id == user_id)
-            conv_ids = [c.id for c in conv_query.all()]
-            if conv_ids:
-                db.query(Text).filter(Text.conversation_id.in_(conv_ids)).delete(
-                    synchronize_session=False
-                )
-                db.query(Conversation).filter(Conversation.id.in_(conv_ids)).delete(
-                    synchronize_session=False
-                )
+            if target_ids:
+                convs = db.query(Conversation).filter(
+                    Conversation.id.in_(target_ids),
+                    Conversation.user_id == user_id,
+                    Conversation.character_id == cid,
+                ).all()
+                matched_ids = [int(conv.id) for conv in convs]
+                if matched_ids:
+                    db.query(Text).filter(
+                        Text.conversation_id.in_(matched_ids)).delete(
+                        synchronize_session=False
+                    )
+                    db.query(Conversation).filter(
+                        Conversation.id.in_(matched_ids),
+                        Conversation.user_id == user_id,
+                        Conversation.character_id == cid,
+                    ).delete(synchronize_session=False)
 
             db.delete(character)
             db.commit()

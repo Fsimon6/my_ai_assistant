@@ -1,6 +1,7 @@
 """
 AI角色API路由
 """
+from contextlib import AsyncExitStack
 from typing import List, Tuple
 from fastapi import APIRouter, HTTPException, Depends, Query
 from requests import Session
@@ -168,9 +169,27 @@ async def delete_character(
         db: Session = Depends(get_db)
 ):
     """删除AI角色（需要登录，仅限本人）"""
-    result = character_service.delete_character(character_id, user_id=current_user.id)
-    if not result['success']:
-        raise HTTPException(status_code=404, detail=result.get('error', '角色不存在'))
+    try:
+        cid = int(character_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=404, detail='角色不存在')
+
+    pair_lock = get_conversation_pair_lock(current_user.id, cid)
+    async with pair_lock:
+        conv_ids = sorted(set(conversation_service.get_conversation_ids_for_character(
+            current_user.id, cid)))
+        async with AsyncExitStack() as stack:
+            for conv_id in conv_ids:
+                await stack.enter_async_context(get_conversation_lock(conv_id))
+
+            result = character_service.delete_character(
+                character_id, user_id=current_user.id,
+                conversation_ids=conv_ids)
+            if not result['success']:
+                raise HTTPException(status_code=404, detail=result.get('error', '角色不存在'))
+
+            # 仅在删除事务提交成功（service 返回 success）后推进 generation。
+            bump_conversation_pair_generation(current_user.id, cid)
 
     return api_response.success(
         data=None,
@@ -334,16 +353,24 @@ async def clear_character_conversation(
     # 与普通 Chat 的生成生命周期使用同一 pair lock；Clear 必须等待活动生成结束。
     pair_lock = get_conversation_pair_lock(current_user.id, character.id)
     async with pair_lock:
-        conv_id = conversation_service.get_existing_conversation_id(
-            current_user.id, character.id)
-        if conv_id is None:
-            conversation_service.clear_conversation(current_user.id, character.id)
-        else:
-            async with get_conversation_lock(conv_id):
-                conversation_service.clear_conversation(
-                    current_user.id, character.id)
-        # Clear 成功后推进生命周期代号；任何在 Clear 前开始但尚未执行完成的旧请求
-        # 必须拒绝，不得在 Clear 后创建/写入新 Conversation。
-        bump_conversation_pair_generation(current_user.id, character.id)
+        conv_ids = sorted(conversation_service.get_conversation_ids_for_character(
+            current_user.id, character.id))
+        async with AsyncExitStack() as stack:
+            for conv_id in conv_ids:
+                await stack.enter_async_context(get_conversation_lock(conv_id))
+
+            # 锁后复核：pair lock 应阻止遵守协议的创建路径；若集合仍变化则拒绝删除，
+            # 避免对未持有锁的记录执行删除。
+            revalidated_ids = sorted(
+                conversation_service.get_conversation_ids_for_character(
+                    current_user.id, character.id))
+            if revalidated_ids != conv_ids:
+                raise HTTPException(
+                    status_code=409, detail='对话状态已变化，请重试清空操作')
+
+            conversation_service.clear_conversation(
+                current_user.id, character.id, conversation_ids=revalidated_ids)
+            # 仅在清理服务成功返回（commit 完成）后推进 generation。
+            bump_conversation_pair_generation(current_user.id, character.id)
 
     return api_response.success(data=None, text='对话已清空')

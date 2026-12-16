@@ -24,7 +24,7 @@
   历史遗留消息 meta_info 为空 → 视为「无来源标记」，永不被排除（向后兼容）。
 """
 import asyncio
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Sequence, Tuple
 
 from backend.database.base import SessionLocal
 from backend.models.character import Conversation, Text
@@ -110,6 +110,19 @@ class ConversationService:
                 Conversation.character_id == character_id,
             ).first()
             return conv.id if conv else None
+        finally:
+            db.close()
+
+    def get_conversation_ids_for_character(
+            self, user_id: int, character_id: int) -> List[int]:
+        """返回某 (user, character) 的全部 Conversation ID，按 ID 升序。"""
+        db = SessionLocal()
+        try:
+            rows = db.query(Conversation.id).filter(
+                Conversation.user_id == user_id,
+                Conversation.character_id == character_id,
+            ).order_by(Conversation.id.asc()).all()
+            return [int(row[0]) for row in rows]
         finally:
             db.close()
 
@@ -378,21 +391,40 @@ class ConversationService:
             db.close()
 
 
-    def clear_conversation(self, user_id: int, character_id: int) -> bool:
-        """清空指定 (user, character) 的当前对话：删除其全部 Text 与 Conversation 本身。
-        幂等：若对话不存在，返回 True。不删除 Character / User / 其他 Conversation。"""
+    def clear_conversation(
+            self, user_id: int, character_id: int,
+            conversation_ids: Sequence[int]) -> bool:
+        """删除调用方锁定并复核过的目标 Conversation 及其 Text。
+
+        conversation_ids 是唯一删除边界；空集合为幂等 no-op，不执行 commit。
+        """
         db = SessionLocal()
         try:
-            conv = db.query(Conversation).filter(
+            target_ids = sorted({int(cid) for cid in conversation_ids})
+            if not target_ids:
+                return True
+
+            convs = db.query(Conversation).filter(
+                Conversation.id.in_(target_ids),
                 Conversation.user_id == user_id,
                 Conversation.character_id == character_id,
-            ).first()
-            if conv is None:
+            ).all()
+            if not convs:
                 return True
-            db.query(Text).filter(Text.conversation_id == conv.id).delete()
-            db.delete(conv)
+
+            matched_ids = [int(conv.id) for conv in convs]
+            db.query(Text).filter(Text.conversation_id.in_(matched_ids)).delete(
+                synchronize_session=False)
+            db.query(Conversation).filter(
+                Conversation.id.in_(matched_ids),
+                Conversation.user_id == user_id,
+                Conversation.character_id == character_id,
+            ).delete(synchronize_session=False)
             db.commit()
             return True
+        except Exception:
+            db.rollback()
+            raise
         finally:
             db.close()
 

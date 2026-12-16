@@ -4,6 +4,7 @@ from pydantic import BaseModel
 from typing import Any, Dict, List, Optional
 from dataclasses import dataclass
 from enum import Enum
+from contextlib import AsyncExitStack
 import asyncio
 import json
 import os
@@ -355,6 +356,7 @@ async def query_with_history(
         if has_target_user != has_target_assistant:
             raise HTTPException(status_code=400, detail='regenerate 目标消息参数不完整')
 
+        character_id_int = admitted_character_id
         regenerate_target = None
         if has_target_user:
             if not req.character_id:
@@ -363,40 +365,26 @@ async def query_with_history(
                 character_id_int = int(req.character_id)
             except (TypeError, ValueError):
                 raise HTTPException(status_code=400, detail='regenerate 角色无效')
-            regenerate_target = conversation_service.get_regenerate_target(
-                current_user.id,
-                character_id_int,
-                target_user_id,
-                target_assistant_id,
-                SOURCE_RAG,
-            )
-            if regenerate_target is None or regenerate_target['user_content'] != req.query:
-                raise HTTPException(status_code=400, detail='regenerate 目标消息无效或不属于当前会话')
-            conv_id = regenerate_target['conversation_id']
+            if req.stream:
+                regenerate_target = conversation_service.get_regenerate_target(
+                    current_user.id,
+                    character_id_int,
+                    target_user_id,
+                    target_assistant_id,
+                    SOURCE_RAG,
+                )
+                if regenerate_target is None or regenerate_target['user_content'] != req.query:
+                    raise HTTPException(status_code=400, detail='regenerate 目标消息无效或不属于当前会话')
+                conv_id = regenerate_target['conversation_id']
+            else:
+                # non-stream regenerate 目标解析延迟到 pair lock + generation guard 之后。
+                conv_id = None
         else:
-            # streaming 时延迟到 generator 取得 pair lock 并通过 generation guard 后再解析/创建。
-            conv_id = None if req.stream else _resolve_rag_conversation_id(
-                req.character_id, current_user.id)
-        effective_model = char_model if (char_model and char_api_key) else settings.LLM_MODEL
+            # streaming/non-stream 都延迟到取得 pair lock 并通过 generation guard 后再解析/创建。
+            conv_id = None
 
-        # 有 character_id 时以服务端历史为权威，排除 failed 与 Excel 工具轮次；
-        # 无 character_id 时保持旧行为，使用调用方传入 history。
-        # streaming 的 Conversation 历史在 generator 取得锁后再读取；non-stream 保持原行为。
+        effective_model = char_model if (char_model and char_api_key) else settings.LLM_MODEL
         history_for_rag = req.history
-        if conv_id is not None and not req.stream:
-            try:
-                if regenerate_target is not None:
-                    history_for_rag = conversation_service.get_history(
-                        conv_id,
-                        exclude_sources=[SOURCE_EXCEL],
-                        before_message_id=regenerate_target['user_id'],
-                    )
-                else:
-                    history_for_rag = conversation_service.get_history(
-                        conv_id, exclude_sources=[SOURCE_EXCEL])
-            except Exception as he:
-                logger.warning('读取 RAG 服务端历史失败，使用空历史：%s', he)
-                history_for_rag = []
 
         def _persist_message(role: str, content: str) -> PersistResult:
             """写入一条对话记录，并区分无需持久化、成功和失败。"""
@@ -595,97 +583,165 @@ async def query_with_history(
             response_text = ''
             sources = []
             error = {}
-            if regenerate_target is not None:
-                user_message_id = None
-                query_text = regenerate_target['user_content']
-            else:
-                user_result = _persist_message('user', req.query)
-                if user_result.status is PersistStatus.FAILED:
-                    return {
-                        'success': False,
-                        'response': response_text,
-                        'sources': [],
-                        'error': '保存用户消息失败',
-                        'query': req.query,
-                        'timestamp': datetime.now().isoformat()
-                    }
-                user_message_id = user_result.message_id
-                query_text = req.query
-            try:
-                async for chunk in rag_service.query_with_history(
-                    query=query_text,
-                    history=history_for_rag,
-                    context_count=req.context_count,
-                    user_id=current_user.id,
-                    model=char_model,
-                    api_key=char_api_key,
-                    document_id=req.document_id,
-                    sources_out=sources,
-                    error_out=error,
-                ):
-                    response_text += chunk
-                if error:
-                    _mark_failed(user_message_id)
-                    return {
-                        'success': False,
-                        'response': response_text,
-                        'sources': [],
-                        'error': error.get('error') or 'RAG 查询失败',
-                        'query': req.query,
-                        'timestamp': datetime.now().isoformat()
-                    }
+            user_message_id = None
+
+            async with AsyncExitStack() as stack:
+                if admitted_pair_generation is not None:
+                    pair_lock = get_conversation_pair_lock(
+                        current_user.id, admitted_character_id)
+                    await stack.enter_async_context(pair_lock)
+
+                    if admitted_pair_generation != get_conversation_pair_generation(
+                            current_user.id, admitted_character_id):
+                        return {
+                            'success': False,
+                            'response': '',
+                            'sources': [],
+                            'error': '对话已被清空，请重新发送',
+                            'query': req.query,
+                            'timestamp': datetime.now().isoformat()
+                        }
+
+                    if regenerate_target is None and has_target_user:
+                        if not req.character_id:
+                            raise HTTPException(status_code=400, detail='regenerate 缺少角色')
+                        try:
+                            character_id_int = int(req.character_id)
+                        except (TypeError, ValueError):
+                            raise HTTPException(status_code=400, detail='regenerate 角色无效')
+                        regenerate_target = conversation_service.get_regenerate_target(
+                            current_user.id,
+                            character_id_int,
+                            target_user_id,
+                            target_assistant_id,
+                            SOURCE_RAG,
+                        )
+                        if regenerate_target is None or regenerate_target['user_content'] != req.query:
+                            raise HTTPException(
+                                status_code=400,
+                                detail='regenerate 目标消息无效或不属于当前会话')
+                        conv_id = regenerate_target['conversation_id']
+                    elif regenerate_target is None:
+                        conv_id = _resolve_rag_conversation_id(
+                            req.character_id, current_user.id)
+
+                    if conv_id is not None and admitted_character_id is not None:
+                        await stack.enter_async_context(get_conversation_lock(conv_id))
+                        if not conversation_service.conversation_exists(
+                                conv_id, current_user.id, admitted_character_id):
+                            return {
+                                'success': False,
+                                'response': '',
+                                'sources': [],
+                                'error': '对话已被清空，请重新发送',
+                                'query': req.query,
+                                'timestamp': datetime.now().isoformat()
+                            }
+                        try:
+                            if regenerate_target is not None:
+                                history_for_rag = conversation_service.get_history(
+                                    conv_id,
+                                    exclude_sources=[SOURCE_EXCEL],
+                                    before_message_id=regenerate_target['user_id'],
+                                )
+                            else:
+                                history_for_rag = conversation_service.get_history(
+                                    conv_id, exclude_sources=[SOURCE_EXCEL])
+                        except Exception as he:
+                            logger.warning('读取 RAG 服务端历史失败，使用空历史：%s', he)
+                            history_for_rag = []
+
                 if regenerate_target is not None:
-                    if not response_text:
-                        return {
-                            'success': False,
-                            'response': response_text,
-                            'sources': [],
-                            'error': '重新生成结果为空',
-                            'query': req.query,
-                            'timestamp': datetime.now().isoformat()
-                        }
-                    replaced = conversation_service.replace_assistant_message(
-                        current_user.id,
-                        character_id_int,
-                        regenerate_target['user_id'],
-                        regenerate_target['assistant_id'],
-                        SOURCE_RAG,
-                        regenerate_target['assistant_content'],
-                        response_text,
-                        effective_model,
-                    )
-                    if not replaced:
-                        return {
-                            'success': False,
-                            'response': response_text,
-                            'sources': [],
-                            'error': '更新原助手消息失败或目标已变更',
-                            'query': req.query,
-                            'timestamp': datetime.now().isoformat()
-                        }
+                    query_text = regenerate_target['user_content']
                 else:
-                    assistant_result = _persist_message('assistant', response_text)
-                    if assistant_result.status is PersistStatus.FAILED:
+                    user_result = _persist_message('user', req.query)
+                    if user_result.status is PersistStatus.FAILED:
+                        return {
+                            'success': False,
+                            'response': response_text,
+                            'sources': [],
+                            'error': '保存用户消息失败',
+                            'query': req.query,
+                            'timestamp': datetime.now().isoformat()
+                        }
+                    user_message_id = user_result.message_id
+                    query_text = req.query
+
+                try:
+                    async for chunk in rag_service.query_with_history(
+                        query=query_text,
+                        history=history_for_rag,
+                        context_count=req.context_count,
+                        user_id=current_user.id,
+                        model=char_model,
+                        api_key=char_api_key,
+                        document_id=req.document_id,
+                        sources_out=sources,
+                        error_out=error,
+                    ):
+                        response_text += chunk
+                    if error:
                         _mark_failed(user_message_id)
                         return {
                             'success': False,
                             'response': response_text,
                             'sources': [],
-                            'error': '保存助手消息失败',
+                            'error': error.get('error') or 'RAG 查询失败',
                             'query': req.query,
                             'timestamp': datetime.now().isoformat()
                         }
-            except (asyncio.CancelledError, GeneratorExit):
-                _mark_failed(user_message_id)
-                raise
+                    if regenerate_target is not None:
+                        if not response_text:
+                            return {
+                                'success': False,
+                                'response': response_text,
+                                'sources': [],
+                                'error': '重新生成结果为空',
+                                'query': req.query,
+                                'timestamp': datetime.now().isoformat()
+                            }
+                        replaced = conversation_service.replace_assistant_message(
+                            current_user.id,
+                            character_id_int,
+                            regenerate_target['user_id'],
+                            regenerate_target['assistant_id'],
+                            SOURCE_RAG,
+                            regenerate_target['assistant_content'],
+                            response_text,
+                            effective_model,
+                        )
+                        if not replaced:
+                            return {
+                                'success': False,
+                                'response': response_text,
+                                'sources': [],
+                                'error': '更新原助手消息失败或目标已变更',
+                                'query': req.query,
+                                'timestamp': datetime.now().isoformat()
+                            }
+                    else:
+                        assistant_result = _persist_message('assistant', response_text)
+                        if assistant_result.status is PersistStatus.FAILED:
+                            _mark_failed(user_message_id)
+                            return {
+                                'success': False,
+                                'response': response_text,
+                                'sources': [],
+                                'error': '保存助手消息失败',
+                                'query': req.query,
+                                'timestamp': datetime.now().isoformat()
+                            }
+                except (asyncio.CancelledError, GeneratorExit):
+                    _mark_failed(user_message_id)
+                    raise
 
-            return {
-                'success': True,
-                'response': response_text,
-                'sources': sources,
-                'query': req.query,
-                'timestamp': datetime.now().isoformat()
-            }
+                return {
+                    'success': True,
+                    'response': response_text,
+                    'sources': sources,
+                    'query': req.query,
+                    'timestamp': datetime.now().isoformat()
+                }
 
     except HTTPException:
         raise
@@ -1558,6 +1614,18 @@ async def excel_nl_query(
         if llm is None:
             llm = get_llm()
 
+        # 在 Provider await 之前捕获 Excel NL 请求的 admission generation。
+        excel_character_id = None
+        excel_pair_generation = None
+        if req.character_id:
+            try:
+                excel_character_id = int(req.character_id)
+            except (TypeError, ValueError):
+                excel_character_id = None
+            if excel_character_id is not None:
+                excel_pair_generation = get_conversation_pair_generation(
+                    current_user.id, excel_character_id)
+
         catalog = excel_store.list_excel_catalog(user_id=current_user.id)
 
         # Phase 1D / 3A：取出本会话的「上一轮查询上下文」与「上一轮统计上下文」
@@ -1593,64 +1661,107 @@ async def excel_nl_query(
         # 其它情况（闲聊/澄清/失败）标记为非表格轮次，阻断错误的上下文复用。
         # 两类上下文互相隔离：统计成功会令分页上下文失效，反之亦然。
         status = outcome.get('status')
-        if status == 'ok' and outcome.get('new_analysis_context'):
-            # Phase 4A：多步分析成功 -> 只保留分析上下文（分页/统计上下文同时失效）
-            try:
-                analysis_store.save_analysis(AnalysisContext(**outcome['new_analysis_context']))
-            except Exception as ana_err:
-                logger.warning(f'保存多步分析上下文失败：{ana_err}')
-            store.mark_other_turn(current_user.id, session_key)
-            agg_store.mark_other_turn(current_user.id, session_key)
-        elif status == 'ok' and outcome.get('new_aggregate_context'):
-            try:
-                agg_store.save_aggregate(AggregateContext(**outcome['new_aggregate_context']))
-            except Exception as agg_err:
-                logger.warning(f'保存统计上下文失败：{agg_err}')
-            store.mark_other_turn(current_user.id, session_key)
-            analysis_store.mark_other_turn(current_user.id, session_key)
-        elif status == 'ok' and outcome.get('new_context'):
-            try:
-                store.save_excel(ExcelQueryContext(**outcome['new_context']))
-            except Exception as ctx_err:  # 上下文保存失败不应影响查询结果
-                logger.warning(f'保存表格查询上下文失败：{ctx_err}')
-            agg_store.mark_other_turn(current_user.id, session_key)
-            analysis_store.mark_other_turn(current_user.id, session_key)
-        else:
-            store.mark_other_turn(current_user.id, session_key)
-            agg_store.mark_other_turn(current_user.id, session_key)
-            analysis_store.mark_other_turn(current_user.id, session_key)
+        excel_pair_lock = None
+        excel_pair_acquired = False
+        excel_conv_lock = None
+        excel_conv_acquired = False
+        conv_id = None
 
-        # ===== 对话历史持久化（表格查询模式）=====
-        # 背景：本端点此前完全没有落库逻辑。前端 sendMessage 中「表格查询」优先级最高且
-        # 直接 return，所以「知识库 + 表格查询」同时开启时也会走这里，导致聊天记录无法保存。
-        # 保存规则（避免与前端回退链路重复写入）：
-        #   * status == 'not_excel' **不保存** —— 前端会回收占位并回退到 RAG / 普通聊天链路，
-        #     由那条链路保存；此处若也保存会造成同一轮写两遍。
-        #   * 其余状态（用户确实看到了回复）保存一轮 user + assistant。
-        #   * assistant 侧保存后端已生成的结构化查询摘要（outcome['message']）。
-        # 复用与 /query-with-history 相同的 conversation_service，不复制业务逻辑；
-        # character_id 缺失时跳过（向后兼容）；落库失败只记日志，绝不影响查询响应。
-        if status != 'not_excel':
-            conv_id = _resolve_rag_conversation_id(req.character_id, current_user.id)
+        try:
+            if excel_pair_generation is not None:
+                excel_pair_lock = get_conversation_pair_lock(
+                    current_user.id, excel_character_id)
+                await excel_pair_lock.acquire()
+                excel_pair_acquired = True
 
-            def _persist_excel_turn(role: str, content: str, snapshot: Any = None) -> None:
-                """端点内的薄封装：委托 ``persist_excel_turn``（生产唯一写入口）。
+                if excel_pair_generation != get_conversation_pair_generation(
+                        current_user.id, excel_character_id):
+                    return {
+                        'success': False,
+                        'status': 'error',
+                        'stale': True,
+                        'message': '对话已被清空，请重新发送',
+                        'error_code': 'CONVERSATION_CLEARED',
+                        'timestamp': datetime.now().isoformat(),
+                    }
 
-                ``snapshot`` = ``build_excel_history_snapshot(outcome)`` 的**本体**；
-                包装成 ``meta_info['excel']`` 只由 ``build_excel_turn_meta`` 做一次
-                （2026-09-28 修复：此处曾多包一层 ``{'excel': …}``，导致落库双层包裹、
-                历史卡片无法恢复）。``source='excel'`` 保持不变，普通聊天链路
-                仍可经 ``exclude_sources`` 整轮丢弃表格轮次。"""
-                persist_excel_turn(conv_id, role, content, effective_model, snapshot)
+            if status == 'ok' and outcome.get('new_analysis_context'):
+                # Phase 4A：多步分析成功 -> 只保留分析上下文（分页/统计上下文同时失效）
+                try:
+                    analysis_store.save_analysis(AnalysisContext(**outcome['new_analysis_context']))
+                except Exception as ana_err:
+                    logger.warning(f'保存多步分析上下文失败：{ana_err}')
+                store.mark_other_turn(current_user.id, session_key)
+                agg_store.mark_other_turn(current_user.id, session_key)
+            elif status == 'ok' and outcome.get('new_aggregate_context'):
+                try:
+                    agg_store.save_aggregate(AggregateContext(**outcome['new_aggregate_context']))
+                except Exception as agg_err:
+                    logger.warning(f'保存统计上下文失败：{agg_err}')
+                store.mark_other_turn(current_user.id, session_key)
+                analysis_store.mark_other_turn(current_user.id, session_key)
+            elif status == 'ok' and outcome.get('new_context'):
+                try:
+                    store.save_excel(ExcelQueryContext(**outcome['new_context']))
+                except Exception as ctx_err:  # 上下文保存失败不应影响查询结果
+                    logger.warning(f'保存表格查询上下文失败：{ctx_err}')
+                agg_store.mark_other_turn(current_user.id, session_key)
+                analysis_store.mark_other_turn(current_user.id, session_key)
+            else:
+                store.mark_other_turn(current_user.id, session_key)
+                agg_store.mark_other_turn(current_user.id, session_key)
+                analysis_store.mark_other_turn(current_user.id, session_key)
 
-            _persist_excel_turn('user', message)
-            try:
-                _history_snapshot = build_excel_history_snapshot(outcome)
-            except Exception as se:            # 快照构建失败绝不影响查询响应
-                _history_snapshot = None
-                logger.warning('构建 Excel 历史快照失败（忽略）：%s', se)
-            _persist_excel_turn('assistant', outcome.get('message') or '（表格查询完成）',
-                                _history_snapshot)
+            # ===== 对话历史持久化（表格查询模式）=====
+            # 只有 admission generation 仍有效的请求才允许解析/创建 Conversation。
+            # character_id 缺失时保持原有“不持久化 Conversation”的兼容行为。
+            if status != 'not_excel' and excel_pair_generation is not None:
+                conv_id = _resolve_rag_conversation_id(req.character_id, current_user.id)
+
+                if conv_id is not None:
+                    excel_conv_lock = get_conversation_lock(conv_id)
+                    await excel_conv_lock.acquire()
+                    excel_conv_acquired = True
+
+                    if not conversation_service.conversation_exists(
+                            conv_id, current_user.id, excel_character_id):
+                        return {
+                            'success': False,
+                            'status': 'error',
+                            'stale': True,
+                            'message': '对话已被清空，请重新发送',
+                            'error_code': 'CONVERSATION_CLEARED',
+                            'timestamp': datetime.now().isoformat(),
+                        }
+
+                    def _persist_excel_turn(role: str, content: str, snapshot: Any = None) -> None:
+                        """端点内的薄封装：委托 ``persist_excel_turn``（生产唯一写入口）。"""
+                        persist_excel_turn(conv_id, role, content, effective_model, snapshot)
+
+                    _persist_excel_turn('user', message)
+                    try:
+                        _history_snapshot = build_excel_history_snapshot(outcome)
+                    except Exception as se:            # 快照构建失败绝不影响查询响应
+                        _history_snapshot = None
+                        logger.warning('构建 Excel 历史快照失败（忽略）：%s', se)
+                    _persist_excel_turn(
+                        'assistant', outcome.get('message') or '（表格查询完成）',
+                        _history_snapshot)
+        finally:
+            if excel_conv_acquired and excel_conv_lock is not None:
+                try:
+                    excel_conv_lock.release()
+                except Exception:
+                    pass
+                finally:
+                    excel_conv_acquired = False
+            if excel_pair_acquired and excel_pair_lock is not None:
+                try:
+                    excel_pair_lock.release()
+                except Exception:
+                    pass
+                finally:
+                    excel_pair_acquired = False
 
         return {
             'success': True,
