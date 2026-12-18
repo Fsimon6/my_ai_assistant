@@ -520,6 +520,7 @@ async def query_with_history(
                                 replaced = conversation_service.replace_assistant_message(
                                     current_user.id,
                                     character_id_int,
+                                    conv_id,
                                     regenerate_target['user_id'],
                                     regenerate_target['assistant_id'],
                                     SOURCE_RAG,
@@ -703,6 +704,7 @@ async def query_with_history(
                         replaced = conversation_service.replace_assistant_message(
                             current_user.id,
                             character_id_int,
+                            conv_id,
                             regenerate_target['user_id'],
                             regenerate_target['assistant_id'],
                             SOURCE_RAG,

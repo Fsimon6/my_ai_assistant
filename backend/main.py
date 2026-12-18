@@ -432,6 +432,7 @@ async def speak_to_character_stream(
                 replaced = conversation_service.replace_assistant_message(
                     current_user.id,
                     cid_int,
+                    conv_id,
                     regenerate_target['user_id'],
                     regenerate_target['assistant_id'],
                     SOURCE_CHAT,

@@ -79,7 +79,7 @@ def test_get_regenerate_target_and_replace_keeps_ids_and_user(temp_conv):
     original_created_at = _row(session, assistant_id).created_at
 
     assert conv.replace_assistant_message(
-        USER, CHARACTER, user_id, assistant_id, SOURCE_CHAT,
+        USER, CHARACTER, conv_id, user_id, assistant_id, SOURCE_CHAT,
         '原回答', '新回答', MODEL,
     ) is True
 
@@ -98,7 +98,7 @@ def test_replace_rejects_wrong_expected_content_without_mutation(temp_conv):
     user_id, assistant_id = _pair(conv_id)
 
     assert conv.replace_assistant_message(
-        USER, CHARACTER, user_id, assistant_id, SOURCE_CHAT,
+        USER, CHARACTER, conv_id, user_id, assistant_id, SOURCE_CHAT,
         '不是旧回答', '新回答', MODEL,
     ) is False
     assert _row(session, assistant_id).content == '原回答'
@@ -111,23 +111,23 @@ def test_replace_rejects_role_source_conversation_user_and_character_mismatch(te
     other_user, other_assistant = _pair(other_conv)
 
     assert conv.replace_assistant_message(
-        USER, CHARACTER, assistant_id, user_id, SOURCE_CHAT,
+        USER, CHARACTER, conv_id, assistant_id, user_id, SOURCE_CHAT,
         '原回答', 'x', MODEL,
     ) is False
     assert conv.replace_assistant_message(
-        USER, CHARACTER, user_id, assistant_id, SOURCE_RAG,
+        USER, CHARACTER, conv_id, user_id, assistant_id, SOURCE_RAG,
         '原回答', 'x', MODEL,
     ) is False
     assert conv.replace_assistant_message(
-        OTHER_USER, CHARACTER, user_id, assistant_id, SOURCE_CHAT,
+        OTHER_USER, CHARACTER, conv_id, user_id, assistant_id, SOURCE_CHAT,
         '原回答', 'x', MODEL,
     ) is False
     assert conv.replace_assistant_message(
-        USER, OTHER_CHARACTER, user_id, assistant_id, SOURCE_CHAT,
+        USER, OTHER_CHARACTER, conv_id, user_id, assistant_id, SOURCE_CHAT,
         '原回答', 'x', MODEL,
     ) is False
     assert conv.replace_assistant_message(
-        USER, CHARACTER, user_id, other_assistant, SOURCE_CHAT,
+        USER, CHARACTER, conv_id, user_id, other_assistant, SOURCE_CHAT,
         '原回答', 'x', MODEL,
     ) is False
     assert _row(session, assistant_id).content == '原回答'
@@ -145,7 +145,7 @@ def test_replace_rejects_non_adjacent_target_pair(temp_conv):
     assert middle_id > user_id
 
     assert conv.replace_assistant_message(
-        USER, CHARACTER, user_id, assistant_id, SOURCE_CHAT,
+        USER, CHARACTER, conv_id, user_id, assistant_id, SOURCE_CHAT,
         '原回答', 'x', MODEL,
     ) is False
     assert _row(session, assistant_id).content == '原回答'
@@ -158,7 +158,7 @@ def test_replace_rejects_source_mismatch_before_update(temp_conv):
     assert conv.get_regenerate_target(
         USER, CHARACTER, user_id, assistant_id, SOURCE_CHAT) is None
     assert conv.replace_assistant_message(
-        USER, CHARACTER, user_id, assistant_id, SOURCE_CHAT,
+        USER, CHARACTER, conv_id, user_id, assistant_id, SOURCE_CHAT,
         '原回答', '新回答', MODEL,
     ) is False
     assert _row(session, assistant_id).content == '原回答'

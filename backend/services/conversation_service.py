@@ -256,6 +256,7 @@ class ConversationService:
             self,
             user_id: int,
             character_id: int,
+            conversation_id: int,
             target_user_message_id: int,
             target_assistant_message_id: int,
             expected_source: str,
@@ -263,12 +264,13 @@ class ConversationService:
             new_content: str,
             model: Optional[str] = None,
     ) -> bool:
-        """原子替换 assistant 正文；失败/冲突 rollback，绝不删除旧记录。"""
+        """原子替换 assistant 正文；只允许操作请求已确定的 Conversation。"""
         if not new_content:
             return False
         db = SessionLocal()
         try:
             conversation = db.query(Conversation).filter(
+                Conversation.id == conversation_id,
                 Conversation.user_id == user_id,
                 Conversation.character_id == character_id,
             ).first()
