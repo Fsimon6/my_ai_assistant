@@ -8,6 +8,9 @@ import time
 import json
 import asyncio
 import logging
+import inspect
+from collections import deque
+from dataclasses import dataclass
 
 from backend.services.conversation_service import (
     conv_locks, get_conversation_lock, get_conversation_pair_generation,
@@ -40,6 +43,269 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
 )
 logger = logging.getLogger(__name__)
+
+
+# ==================== R37 streaming response cleanup ownership ====================
+# 仅用于本项目 Normal Chat / RAG 自己创建并独占传入的 async generator。
+# 注意：aclose() 正常返回只表示 generator 关闭流程完成，不代表 generator
+# finally 中的 conversation/pair lock release 一定成功；锁 release 的
+# 可观测性问题仍按独立 remediation 处理。
+
+_STREAM_DIAGNOSTICS_LIMIT = 32
+_EMPTY_DIAGNOSTICS = ()
+_STREAM_PRIORITY = {'P': 0, 'C': 1, 'G': 2, 'U': 3, 'E': 4}
+
+
+@dataclass(frozen=True)
+class _StreamWinner:
+    exc: BaseException
+    category: str
+    source: str
+
+
+@dataclass(frozen=True)
+class _DiagnosticToken:
+    category: str
+    phase: str
+
+
+class _CloseStateError(RuntimeError):
+    """关闭状态机拒绝重复/并发 close 尝试。"""
+
+
+class _RepeatedCallError(RuntimeError):
+    """同一个 Response 实例不允许重复 __call__。"""
+
+
+class _CleanupErrors(RuntimeError):
+    """聚合无 primary 时的普通 cleanup Exception。"""
+
+    def __init__(self, errors, diagnostics=_EMPTY_DIAGNOSTICS):
+        self.errors = list(errors)
+        self.diagnostics = (
+            diagnostics if type(diagnostics) is tuple
+            else _EMPTY_DIAGNOSTICS
+        )
+        if any(not isinstance(exc, Exception) for exc in self.errors):
+            raise TypeError('_CleanupErrors accepts ordinary Exception only')
+        super().__init__(
+            'cleanup failed with %d error(s): %r'
+            % (len(self.errors), self.errors)
+        )
+
+
+def _stream_exception_category(exc):
+    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+        return 'P'
+    if isinstance(exc, asyncio.CancelledError):
+        return 'C'
+    if isinstance(exc, GeneratorExit):
+        return 'G'
+    if not isinstance(exc, Exception):
+        return 'U'
+    return 'E'
+
+
+def _build_diagnostic_token(exc, phase):
+    """只生成 category/phase token；不访问异常实例的 str/repr/traceback/type name。"""
+    try:
+        category = _stream_exception_category(exc)
+        return _DiagnosticToken(category=category, phase=phase)
+    except Exception:
+        return None
+
+
+def _build_cleanup_diagnostics(winner):
+    """只返回 exact tuple；普通诊断失败回退共享空 tuple。"""
+    try:
+        token = _build_diagnostic_token(winner, 'cleanup-winner')
+        if token is not None:
+            return (token,)
+    except Exception:
+        pass
+    return _EMPTY_DIAGNOSTICS
+
+
+def _emit_diagnostic_token(token):
+    """仅在事件循环 callback 中执行的 best-effort 诊断日志。"""
+    try:
+        logger.warning(
+            'stream %s secondary exception category=%s',
+            token.phase, token.category)
+    except Exception:
+        pass
+
+
+def _schedule_diagnostic_token(token):
+    """唯一的诊断日志调度入口；调度失败只视为诊断丢失。"""
+    try:
+        loop = asyncio.get_running_loop()
+        loop.call_soon(_emit_diagnostic_token, token)
+    except Exception:
+        pass
+
+
+def _schedule_secondary_diagnostic(exc, phase):
+    """Construction failure 的 secondary diagnostic 统一入口。"""
+    try:
+        token = _build_diagnostic_token(exc, phase)
+        if token is not None:
+            _schedule_diagnostic_token(token)
+    except Exception:
+        pass
+
+
+def _select_stream_winner(primary, cleanup):
+    """返回 _StreamWinner；source = PRIMARY / CLEANUP。"""
+    if primary is None and cleanup is None:
+        return None
+    if primary is None:
+        return _StreamWinner(
+            cleanup, _stream_exception_category(cleanup), 'CLEANUP')
+    if cleanup is None:
+        return _StreamWinner(
+            primary, _stream_exception_category(primary), 'PRIMARY')
+
+    primary_category = _stream_exception_category(primary)
+    cleanup_category = _stream_exception_category(cleanup)
+    if _STREAM_PRIORITY[cleanup_category] < _STREAM_PRIORITY[primary_category]:
+        return _StreamWinner(cleanup, cleanup_category, 'CLEANUP')
+    # 同类别或 primary 优先级更高：primary-first
+    return _StreamWinner(primary, primary_category, 'PRIMARY')
+
+
+class _OwnedStreamingResponse(StreamingResponse):
+    """项目专用：明确拥有并关闭 route 自己创建的 async generator。"""
+
+    def __init__(self, content, **kwargs):
+        if not inspect.isasyncgen(content):
+            raise TypeError(
+                '_OwnedStreamingResponse requires an async generator '
+                'created and exclusively owned by the route')
+        super().__init__(content, **kwargs)
+        self._owned_iterator = content
+        self._call_started = False
+        self._close_state = 'NOT_ATTEMPTED'
+        # 诊断属于本响应实例；绝不能用模块级共享容器，否则并发/相邻请求
+        # 的 cleanup 诊断会互相污染，也无法区分请求归属。
+        self._diagnostics = deque(maxlen=_STREAM_DIAGNOSTICS_LIMIT)
+        self._diagnostics_dropped = 0
+
+    def _record(self, exc):
+        """整个诊断操作普通 Exception 隔离；不捕获 BaseException。"""
+        try:
+            token = _build_diagnostic_token(exc, 'cleanup-secondary')
+            if token is not None:
+                try:
+                    if len(self._diagnostics) >= self._diagnostics.maxlen:
+                        self._diagnostics_dropped += 1
+                    self._diagnostics.append(token)
+                except Exception:
+                    pass
+                _schedule_diagnostic_token(token)
+        except Exception:
+            pass
+
+    async def _close_owned_iterator(self):
+        if self._close_state == 'SUCCEEDED':
+            return
+        if self._close_state == 'ATTEMPTING':
+            raise _CloseStateError('concurrent close attempt')
+        if self._close_state != 'NOT_ATTEMPTED':
+            raise _CloseStateError(
+                'close not completed: %s' % self._close_state)
+
+        self._close_state = 'ATTEMPTING'
+        try:
+            await self._owned_iterator.aclose()
+        except asyncio.CancelledError:
+            self._close_state = 'INTERRUPTED_CANCELLED'
+            raise
+        except GeneratorExit:
+            self._close_state = 'INTERRUPTED_GENERATOR_EXIT'
+            raise
+        except (KeyboardInterrupt, SystemExit):
+            self._close_state = 'INTERRUPTED_PROCESS_LEVEL'
+            raise
+        except Exception:
+            self._close_state = 'FAILED_ORDINARY'
+            raise
+        except BaseException:
+            self._close_state = 'INTERRUPTED_UNCLASSIFIED_BASEEXCEPTION'
+            raise
+        else:
+            self._close_state = 'SUCCEEDED'
+
+    async def __call__(self, scope, receive, send):
+        if self._call_started:
+            raise _RepeatedCallError('response instance already called')
+        self._call_started = True
+
+        primary = None
+        try:
+            await super().__call__(scope, receive, send)
+        except BaseException as exc:
+            primary = exc
+        finally:
+            # primary process-level：不启动新的异步 cleanup，立即传播。
+            if primary is not None and isinstance(
+                    primary, (KeyboardInterrupt, SystemExit)):
+                self._close_state = 'SKIPPED_PROCESS_LEVEL'
+                raise primary
+
+            cleanup_exc = None
+            try:
+                await self._close_owned_iterator()
+            except BaseException as exc:
+                cleanup_exc = exc
+
+            selection = _select_stream_winner(primary, cleanup_exc)
+            if selection is None:
+                return
+
+            winner = selection.exc
+            category = selection.category
+            source = selection.source
+            if source == 'PRIMARY':
+                if cleanup_exc is not None:
+                    self._record(cleanup_exc)
+                raise winner
+
+            # cleanup 获胜
+            if primary is None and category == 'E':
+                diagnostics = _build_cleanup_diagnostics(winner)
+                raise _CleanupErrors(
+                    [winner], diagnostics=diagnostics) from winner
+            if primary is not None:
+                self._record(primary)
+            raise winner
+
+
+async def _construct_owned_streaming_response(generator, **kwargs):
+    """构造 Response；构造失败时按 R43 设计处理 generator cleanup。"""
+    try:
+        return _OwnedStreamingResponse(generator, **kwargs)
+    except BaseException as construction_exc:
+        # process-level construction error：不启动新的异步 cleanup。
+        if isinstance(construction_exc, (KeyboardInterrupt, SystemExit)):
+            raise
+
+        cleanup_exc = None
+        try:
+            await generator.aclose()
+        except BaseException as exc:
+            cleanup_exc = exc
+
+        selection = _select_stream_winner(construction_exc, cleanup_exc)
+        if selection is not None and selection.source == 'CLEANUP':
+            _schedule_secondary_diagnostic(
+                construction_exc, 'construction-suppressed')
+            raise selection.exc
+
+        if cleanup_exc is not None:
+            _schedule_secondary_diagnostic(cleanup_exc, 'construction-cleanup')
+        raise construction_exc
+
 
 # 导入配置
 try:
@@ -491,8 +757,9 @@ async def speak_to_character_stream(
                 finally:
                     pair_lock_acquired = False
 
-    return StreamingResponse(
-        generate(),
+    stream_generator = generate()
+    return await _construct_owned_streaming_response(
+        stream_generator,
         media_type='application/x-ndjson',
         headers={
             'Cache-Control': 'no-cache',

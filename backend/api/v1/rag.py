@@ -572,8 +572,11 @@ async def query_with_history(
                         finally:
                             pair_lock_acquired = False
 
-            return StreamingResponse(
-                generate(),
+            # 延迟导入，避免 backend.main <-> backend.api.v1.rag 的模块级循环依赖。
+            from backend.main import _construct_owned_streaming_response
+            stream_generator = generate()
+            return await _construct_owned_streaming_response(
+                stream_generator,
                 media_type='application/x-ndjson',
                 headers={
                     'Cache-Control': 'no-cache',
