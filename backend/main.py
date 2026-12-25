@@ -661,6 +661,13 @@ async def speak_to_character_stream(
                         conv_id, 'user', request.message, effective_model,
                         meta_info={'source': SOURCE_CHAT},
                     )
+                    if user_message_id is None:
+                        yield json.dumps({
+                            'type': 'error',
+                            'error': '保存用户消息失败',
+                            'timestamp': datetime.now().isoformat(),
+                        }) + '\n'
+                        return
                     # 来源隔离（P-2）：Excel 表格查询（工具产物）与知识库问答（RAG）都属
                     # **独立能力**，其整轮（user + assistant）一律不进入普通聊天上下文。
                     history = conversation_service.get_history(
@@ -678,13 +685,28 @@ async def speak_to_character_stream(
             else:
                 messages = [{"role": "system", "content": system_prompt}] + history
 
-            async for chunk in llm.chat_completion(messages=messages, stream=True):
-                full_response += chunk
-                yield json.dumps({
-                    "type": "chunk",
-                    "content": chunk,
-                    "timestamp": datetime.now().isoformat(),
-                }) + "\n"
+            llm_stream = llm.chat_completion(messages=messages, stream=True)
+            llm_stream_error = None
+            try:
+                async for chunk in llm_stream:
+                    full_response += chunk
+                    yield json.dumps({
+                        "type": "chunk",
+                        "content": chunk,
+                        "timestamp": datetime.now().isoformat(),
+                    }) + "\n"
+            except BaseException as stream_exc:
+                llm_stream_error = stream_exc
+                raise
+            finally:
+                try:
+                    await llm_stream.aclose()
+                except Exception as close_exc:
+                    if llm_stream_error is None:
+                        raise
+                    logger.warning(
+                        '关闭 Normal Chat LLM 流失败（保留原始异常）：%s: %s',
+                        type(close_exc).__name__, close_exc)
 
             # AI 回复在完整流式结束后写入一次（不按 chunk 写库）
             if regenerate_target is not None:
@@ -715,10 +737,18 @@ async def speak_to_character_stream(
                     return
                 assistant_saved = True
             elif conv_id is not None and full_response:
-                conversation_service.append_message(
+                assistant_message_id = conversation_service.append_message(
                     conv_id, 'assistant', full_response, effective_model,
                     meta_info={'source': SOURCE_CHAT},
                 )
+                if assistant_message_id is None:
+                    _mark_failed()
+                    yield json.dumps({
+                        'type': 'error',
+                        'error': '保存助手消息失败',
+                        'timestamp': datetime.now().isoformat(),
+                    }) + '\n'
+                    return
                 assistant_saved = True
 
             yield json.dumps({

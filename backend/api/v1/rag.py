@@ -1,5 +1,4 @@
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Form, Request
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Any, Dict, List, Optional
 from dataclasses import dataclass
@@ -13,7 +12,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from backend.config.settings import settings
-from backend.services.rag_service import get_rag_service
+from backend.services.rag_service import RAGStreamCloseError, get_rag_service
 from backend.services.conversation_service import (
     conversation_service, SOURCE_RAG, SOURCE_EXCEL,
     get_conversation_lock, get_conversation_pair_generation,
@@ -46,6 +45,10 @@ class PersistResult:
     """持久化结果；message_id 仅在 SAVED 时存在。"""
     status: PersistStatus
     message_id: Optional[int] = None
+
+
+class _ConversationResolutionError(RuntimeError):
+    """Conversation 初始化失败；调用方必须 fail-closed。"""
 
 
 def _error_event(message: str) -> str:
@@ -214,7 +217,7 @@ async def query_document(
                 full_response = ''
                 sources = []
                 error = {}
-                async for chunk in rag_service.rag_query(
+                rag_stream = rag_service.rag_query(
                     query=req.query,
                     context_count=req.context_count,
                     stream=True,
@@ -224,13 +227,32 @@ async def query_document(
                     document_id=req.document_id,
                     sources_out=sources,
                     error_out=error,
-                ):
-                    full_response += chunk
-                    yield json.dumps({
-                        'type': 'chunk',
-                        'content': chunk,
-                        'timestamp': datetime.now().isoformat()
-                    }) + '\n'
+                )
+                stream_error = None
+                try:
+                    async for chunk in rag_stream:
+                        full_response += chunk
+                        yield json.dumps({
+                            'type': 'chunk',
+                            'content': chunk,
+                            'timestamp': datetime.now().isoformat()
+                        }) + '\n'
+                except RAGStreamCloseError as close_error:
+                    stream_error = close_error
+                    yield _error_event('RAG 流清理失败：%s' % close_error)
+                    return
+                except BaseException as stream_exc:
+                    stream_error = stream_exc
+                    raise
+                finally:
+                    try:
+                        await rag_stream.aclose()
+                    except Exception as close_exc:
+                        if stream_error is None:
+                            raise
+                        logger.warning(
+                            '关闭 RAG 查询流失败（保留原始异常）：%s: %s',
+                            type(close_exc).__name__, close_exc)
 
                 # 错误时只发送兼容现有协议的 error 帧，不再发送 complete。
                 if error:
@@ -249,8 +271,11 @@ async def query_document(
                     'timestamp': datetime.now().isoformat()
                 }) + '\n'
 
-            return StreamingResponse(
-                generate(),
+            # 延迟导入，避免 backend.main <-> backend.api.v1.rag 的模块级循环依赖。
+            from backend.main import _construct_owned_streaming_response
+            stream_generator = generate()
+            return await _construct_owned_streaming_response(
+                stream_generator,
                 media_type='application/x-ndjson',
                 headers={
                     'Cache-Control': 'no-cache',
@@ -292,14 +317,20 @@ async def query_document(
         )
 
 
-def _resolve_rag_conversation_id(character_id: Optional[str], user_id: int) -> Optional[int]:
+def _resolve_rag_conversation_id(
+        character_id: Optional[str],
+        user_id: int,
+        *,
+        fail_closed: bool = False,
+) -> Optional[int]:
     """RAG 链路定位（或创建）当前对话 id，供聊天记录持久化复用。
 
     与 ``main.py:/speak/stream`` 使用同一个 conversation_service，不复制业务逻辑。
     - ``character_id`` 缺失（None / 空串）→ 返回 None：调用方跳过持久化，
       保持本端点原有的“无副作用”行为，向后兼容直接调用 API 的场景。
     - ``character_id`` 非法（非整数）→ 返回 None，不抛错。
-    - 数据库侧异常 → 记日志后返回 None（保存失败绝不能影响本次查询响应）。
+    - 数据库侧异常 → ``fail_closed=True`` 时抛出
+      ``_ConversationResolutionError``；默认兼容旧调用方并返回 None。
     """
     if not character_id:
         return None
@@ -309,10 +340,20 @@ def _resolve_rag_conversation_id(character_id: Optional[str], user_id: int) -> O
         logger.warning('RAG 对话记录：character_id 非法，跳过持久化：%r', character_id)
         return None
     try:
-        return conversation_service.get_or_create_conversation_id(user_id, character_id_int)
+        conversation_id = conversation_service.get_or_create_conversation_id(
+            user_id, character_id_int)
     except Exception as e:
-        logger.warning('RAG 对话记录初始化失败（忽略）：%s', e)
+        logger.warning('RAG 对话记录初始化失败：%s', e)
+        if fail_closed:
+            raise _ConversationResolutionError(
+                'RAG 对话记录初始化失败') from e
         return None
+    if conversation_id is None:
+        logger.warning('RAG 对话记录初始化失败：未返回 conversation id')
+        if fail_closed:
+            raise _ConversationResolutionError('RAG 对话记录初始化失败')
+        return None
+    return conversation_id
 
 
 @router.post('/query-with-history')
@@ -445,8 +486,13 @@ async def query_with_history(
 
                         # 通过 generation guard 后才允许解析/创建 Conversation。
                         if conv_id is None:
-                            conv_id = _resolve_rag_conversation_id(
-                                req.character_id, current_user.id)
+                            try:
+                                conv_id = _resolve_rag_conversation_id(
+                                    req.character_id, current_user.id,
+                                    fail_closed=True)
+                            except _ConversationResolutionError:
+                                yield _error_event('保存对话记录初始化失败')
+                                return
 
                         if conv_id is not None and admitted_character_id is not None:
                             conv_lock = get_conversation_lock(conv_id)
@@ -483,7 +529,7 @@ async def query_with_history(
                         query_text = req.query
 
                     try:
-                        async for chunk in rag_service.query_with_history(
+                        rag_stream = rag_service.query_with_history(
                             query=query_text,
                             history=stream_history,
                             context_count=req.context_count,
@@ -493,13 +539,33 @@ async def query_with_history(
                             document_id=req.document_id,
                             sources_out=sources,
                             error_out=error,
-                        ):
-                            full_response += chunk
-                            yield json.dumps({
-                                'type': 'chunk',
-                                'content': chunk,
-                                'timestamp': datetime.now().isoformat()
-                            }) + '\n'
+                        )
+                        stream_error = None
+                        try:
+                            async for chunk in rag_stream:
+                                full_response += chunk
+                                yield json.dumps({
+                                    'type': 'chunk',
+                                    'content': chunk,
+                                    'timestamp': datetime.now().isoformat()
+                                }) + '\n'
+                        except RAGStreamCloseError as close_error:
+                            stream_error = close_error
+                            _mark_failed(user_message_id, assistant_saved)
+                            yield _error_event('RAG 流清理失败：%s' % close_error)
+                            return
+                        except BaseException as stream_exc:
+                            stream_error = stream_exc
+                            raise
+                        finally:
+                            try:
+                                await rag_stream.aclose()
+                            except Exception as close_exc:
+                                if stream_error is None:
+                                    raise
+                                logger.warning(
+                                    '关闭 RAG 带历史流失败（保留原始异常）：%s: %s',
+                                    type(close_exc).__name__, close_exc)
 
                         if error:
                             _mark_failed(user_message_id, assistant_saved)
@@ -626,8 +692,19 @@ async def query_with_history(
                                 detail='regenerate 目标消息无效或不属于当前会话')
                         conv_id = regenerate_target['conversation_id']
                     elif regenerate_target is None:
-                        conv_id = _resolve_rag_conversation_id(
-                            req.character_id, current_user.id)
+                        try:
+                            conv_id = _resolve_rag_conversation_id(
+                                req.character_id, current_user.id,
+                                fail_closed=True)
+                        except _ConversationResolutionError:
+                            return {
+                                'success': False,
+                                'response': response_text,
+                                'sources': [],
+                                'error': '保存对话记录初始化失败',
+                                'query': req.query,
+                                'timestamp': datetime.now().isoformat()
+                            }
 
                     if conv_id is not None and admitted_character_id is not None:
                         await stack.enter_async_context(get_conversation_lock(conv_id))

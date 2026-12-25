@@ -40,6 +40,10 @@ class _ExcelIndexFailure(Exception):
     """内部信号：Excel 本地已成功，索引阶段已处理并记录失败。"""
 
 
+class RAGStreamCloseError(RuntimeError):
+    """内部信号：LLM 流正常结束后，清理阶段发生普通异常。"""
+
+
 class RagService:
     """RAG服务类(带缓存优化)"""
 
@@ -853,9 +857,25 @@ class RagService:
             # 4. 选择 LLM：角色专属或全局默认，随后调用大模型（chat_completion 始终返回异步生成器）
             llm = self._resolve_llm(model, api_key)
             full_response_parts = []
-            async for chunk in llm.chat_completion(messages, stream=True):
-                full_response_parts.append(chunk)
-                yield chunk
+            llm_stream = llm.chat_completion(messages, stream=True)
+            stream_error = None
+            try:
+                async for chunk in llm_stream:
+                    full_response_parts.append(chunk)
+                    yield chunk
+            except BaseException as stream_exc:
+                stream_error = stream_exc
+                raise
+            finally:
+                try:
+                    await llm_stream.aclose()
+                except Exception as close_exc:
+                    if stream_error is None:
+                        raise RAGStreamCloseError(
+                            'LLM stream close failed: %s' % close_exc) from close_exc
+                    logger.warning(
+                        '关闭 RAG LLM 流失败（保留原始异常）：%s: %s',
+                        type(close_exc).__name__, close_exc)
 
             # 流式响应结束后，缓存完整结果（仅全局检索走缓存）
             if use_cache and full_response_parts:
@@ -864,6 +884,8 @@ class RagService:
                 if len(full_response) > 10 and '抱歉，查询过程中出现错误' not in full_response:
                     await self.cache.set(cache_key, full_response, ttl=600)
 
+        except RAGStreamCloseError:
+            raise
         except Exception as e:
             logger.error(f'RAG查询失败：{e}')
             if sources_out is not None:
@@ -1024,9 +1046,27 @@ class RagService:
 
             # 4. 选择 LLM：角色专属或全局默认，随后调用大模型（chat_completion 始终返回异步生成器）
             llm = self._resolve_llm(model, api_key)
-            async for chunk in llm.chat_completion(messages, stream=True):
-                yield chunk
+            llm_stream = llm.chat_completion(messages, stream=True)
+            stream_error = None
+            try:
+                async for chunk in llm_stream:
+                    yield chunk
+            except BaseException as stream_exc:
+                stream_error = stream_exc
+                raise
+            finally:
+                try:
+                    await llm_stream.aclose()
+                except Exception as close_exc:
+                    if stream_error is None:
+                        raise RAGStreamCloseError(
+                            'LLM stream close failed: %s' % close_exc) from close_exc
+                    logger.warning(
+                        '关闭 RAG 带历史 LLM 流失败（保留原始异常）：%s: %s',
+                        type(close_exc).__name__, close_exc)
 
+        except RAGStreamCloseError:
+            raise
         except Exception as e:
             logger.error(f'带历史查询失败：{e}')
             if sources_out is not None:

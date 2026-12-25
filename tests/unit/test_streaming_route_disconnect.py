@@ -6,6 +6,7 @@ the real route-created _OwnedStreamingResponse through ASGI receive/send and
 injects http.disconnect only after the Fake LLM has entered its await.
 """
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -1060,3 +1061,370 @@ def test_rag_query_route_asgi_disconnect_closes_owned_stream(monkeypatch):
         fake_rag.cancelled.is_set()
         or fake_rag.generator_exit.is_set()
     )
+
+
+class _UnexpectedRagQueryService:
+    def __init__(self):
+        self.query_calls = 0
+
+    async def query_with_history(self, **kwargs):
+        self.query_calls += 1
+        yield 'unexpected-provider-output'
+
+
+class _CompatibleRagQueryService:
+    def __init__(self):
+        self.query_calls = 0
+
+    async def query_with_history(self, **kwargs):
+        self.query_calls += 1
+        yield 'compat-ok'
+
+
+def _parse_ndjson_events(chunks):
+    events = []
+    for chunk in chunks:
+        if isinstance(chunk, bytes):
+            chunk = chunk.decode('utf-8')
+        for line in chunk.splitlines():
+            if line.strip():
+                events.append(json.loads(line))
+    return events
+
+
+def _install_rag_conversation_init_failure(monkeypatch):
+    def fail_get_or_create(*args, **kwargs):
+        raise RuntimeError('simulated conversation init failure')
+
+    monkeypatch.setattr(
+        conv_mod.conversation_service,
+        'get_or_create_conversation_id',
+        fail_get_or_create,
+    )
+    monkeypatch.setattr(
+        char_mod.character_service,
+        'get_character',
+        lambda *args, **kwargs: SimpleNamespace(model=None, api_key=None),
+    )
+
+
+def test_rag_query_with_history_conversation_init_failure_emits_error_not_complete(
+        temp_db, monkeypatch):
+    from backend.api.v1 import rag as rag_api
+
+    _engine, session = temp_db
+    fake_rag = _UnexpectedRagQueryService()
+    monkeypatch.setattr(rag_api, 'get_rag_service', lambda: fake_rag)
+    _install_rag_conversation_init_failure(monkeypatch)
+
+    pair_probe = _LockProbe('pair', [])
+    _install_lock_probe(
+        monkeypatch, rag_api, 'get_conversation_pair_lock', pair_probe)
+
+    async def scenario():
+        response = await rag_api.query_with_history(
+            rag_api.QueryWithHistoryRequest(
+                query='conversation init failure',
+                stream=True,
+                character_id='777',
+            ),
+            current_user=SimpleNamespace(id=USER_ID),
+        )
+        assert isinstance(response, main_mod._OwnedStreamingResponse)
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk)
+        return response, chunks
+
+    response, chunks = asyncio.run(scenario())
+    events = _parse_ndjson_events(chunks)
+
+    assert any(event.get('type') == 'error' for event in events)
+    assert not any(event.get('type') == 'complete' for event in events)
+    error_events = [event for event in events if event.get('type') == 'error']
+    assert error_events
+    assert '保存对话记录初始化失败' in error_events[0].get('error', '')
+    assert 'simulated conversation init failure' not in error_events[0].get('error', '')
+    assert fake_rag.query_calls == 0
+    assert pair_probe.real_lock is not None
+    assert pair_probe.real_lock.locked() is False
+
+    check = session()
+    try:
+        assert check.query(Text).count() == 0
+    finally:
+        check.close()
+
+
+def test_rag_query_with_history_nonstream_conversation_init_failure_returns_error(
+        temp_db, monkeypatch):
+    from backend.api.v1 import rag as rag_api
+
+    _engine, session = temp_db
+    fake_rag = _UnexpectedRagQueryService()
+    monkeypatch.setattr(rag_api, 'get_rag_service', lambda: fake_rag)
+    _install_rag_conversation_init_failure(monkeypatch)
+
+    async def scenario():
+        return await rag_api.query_with_history(
+            rag_api.QueryWithHistoryRequest(
+                query='conversation init failure nonstream',
+                stream=False,
+                character_id='777',
+            ),
+            current_user=SimpleNamespace(id=USER_ID),
+        )
+
+    result = asyncio.run(scenario())
+
+    assert isinstance(result, dict)
+    assert result.get('success') is False
+    assert '保存对话记录初始化失败' in result.get('error', '')
+    assert 'simulated conversation init failure' not in result.get('error', '')
+    assert fake_rag.query_calls == 0
+
+    check = session()
+    try:
+        assert check.query(Text).count() == 0
+    finally:
+        check.close()
+
+
+def test_rag_query_with_history_without_character_id_remains_not_required(
+        temp_db, monkeypatch):
+    from backend.api.v1 import rag as rag_api
+
+    _engine, session = temp_db
+    fake_rag = _CompatibleRagQueryService()
+    monkeypatch.setattr(rag_api, 'get_rag_service', lambda: fake_rag)
+
+    async def scenario():
+        response = await rag_api.query_with_history(
+            rag_api.QueryWithHistoryRequest(
+                query='no character compatibility',
+                stream=True,
+                character_id=None,
+            ),
+            current_user=SimpleNamespace(id=USER_ID),
+        )
+        assert isinstance(response, main_mod._OwnedStreamingResponse)
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk)
+        return response, chunks
+
+    response, chunks = asyncio.run(scenario())
+    events = _parse_ndjson_events(chunks)
+
+    assert any(event.get('type') == 'complete' for event in events)
+    assert not any(event.get('type') == 'error' for event in events)
+    assert fake_rag.query_calls == 1
+
+    check = session()
+    try:
+        assert check.query(Text).count() == 0
+    finally:
+        check.close()
+
+
+class _SimpleChatLLM:
+    def __init__(self, chunks=('reply',)):
+        self.chunks = chunks
+        self.completion_calls = 0
+
+    async def chat_completion(self, messages=None, stream=True, **kwargs):
+        self.completion_calls += 1
+        for chunk in self.chunks:
+            yield chunk
+
+
+def _patch_append_message(monkeypatch, role_actions):
+    real_append = conv_mod.conversation_service.append_message
+    calls = []
+
+    def fake_append(conversation_id, role, content, model=None, meta_info=None):
+        calls.append(role)
+        action = role_actions.get(role)
+        if action == 'none':
+            return None
+        if action == 'raise':
+            raise RuntimeError('simulated append failure')
+        return real_append(
+            conversation_id, role, content, model=model, meta_info=meta_info)
+
+    monkeypatch.setattr(
+        conv_mod.conversation_service, 'append_message', fake_append)
+    return calls
+
+
+def _run_normal_chat_stream(temp_db, monkeypatch, role_actions,
+                            llm_chunks=('reply',)):
+    _engine, session = temp_db
+    user_id = 993101
+    character_id, conversation_id = _prepare_normal_chat_db(
+        session, user_id, 'd02-append-test')
+
+    fake_llm = _SimpleChatLLM(llm_chunks)
+    monkeypatch.setattr(llm_service, 'get_llm', lambda: fake_llm)
+    append_calls = _patch_append_message(monkeypatch, role_actions)
+
+    pair_probe = _LockProbe('pair', [])
+    conv_probe = _LockProbe('conv', [])
+    _install_lock_probe(
+        monkeypatch, main_mod, 'get_conversation_pair_lock', pair_probe)
+    _install_lock_probe(
+        monkeypatch, main_mod, 'get_conversation_lock', conv_probe)
+
+    async def scenario():
+        response = await main_mod.speak_to_character_stream(
+            str(character_id),
+            main_mod.SpeakRequest(message='d02 append test', stream=True),
+            current_user=SimpleNamespace(id=user_id),
+        )
+        assert isinstance(response, main_mod._OwnedStreamingResponse)
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk)
+        return response, chunks
+
+    response, chunks = asyncio.run(scenario())
+    return {
+        'response': response,
+        'events': _parse_ndjson_events(chunks),
+        'fake_llm': fake_llm,
+        'append_calls': append_calls,
+        'pair_probe': pair_probe,
+        'conv_probe': conv_probe,
+        'session': session,
+        'conversation_id': conversation_id,
+    }
+
+
+def test_normal_chat_stream_user_append_none_emits_error_not_complete(
+        temp_db, monkeypatch):
+    result = _run_normal_chat_stream(
+        temp_db, monkeypatch, {'user': 'none'})
+
+    events = result['events']
+    assert any(event.get('type') == 'error' for event in events)
+    assert not any(event.get('type') == 'complete' for event in events)
+    assert result['fake_llm'].completion_calls == 0
+    assert result['append_calls'] == ['user']
+    assert result['pair_probe'].real_lock is not None
+    assert result['pair_probe'].real_lock.locked() is False
+    assert result['conv_probe'].real_lock is not None
+    assert result['conv_probe'].real_lock.locked() is False
+
+    check = result['session']()
+    try:
+        assert check.query(Text).filter(
+            Text.conversation_id == result['conversation_id']).count() == 0
+    finally:
+        check.close()
+
+
+def test_normal_chat_stream_assistant_append_none_emits_error_and_marks_user_failed(
+        temp_db, monkeypatch):
+    result = _run_normal_chat_stream(
+        temp_db, monkeypatch, {'assistant': 'none'})
+
+    events = result['events']
+    assert any(event.get('type') == 'error' for event in events)
+    assert not any(event.get('type') == 'complete' for event in events)
+    assert result['fake_llm'].completion_calls == 1
+    assert result['append_calls'] == ['user', 'assistant']
+    assert result['pair_probe'].real_lock is not None
+    assert result['pair_probe'].real_lock.locked() is False
+    assert result['conv_probe'].real_lock is not None
+    assert result['conv_probe'].real_lock.locked() is False
+
+    check = result['session']()
+    try:
+        rows = check.query(Text).filter(
+            Text.conversation_id == result['conversation_id'],
+        ).order_by(Text.id.asc()).all()
+        assert [row.role for row in rows] == ['user']
+        assert rows[0].meta_info == {
+            'source': 'chat',
+            'status': 'failed',
+        }
+        assert check.query(Text).filter(
+            Text.conversation_id == result['conversation_id'],
+            Text.role == 'assistant',
+        ).count() == 0
+    finally:
+        check.close()
+
+
+def test_normal_chat_stream_user_append_exception_emits_error_not_complete(
+        temp_db, monkeypatch):
+    result = _run_normal_chat_stream(
+        temp_db, monkeypatch, {'user': 'raise'})
+
+    events = result['events']
+    assert any(event.get('type') == 'error' for event in events)
+    assert not any(event.get('type') == 'complete' for event in events)
+    assert result['fake_llm'].completion_calls == 0
+    assert result['append_calls'] == ['user']
+    assert result['pair_probe'].real_lock is not None
+    assert result['pair_probe'].real_lock.locked() is False
+    assert result['conv_probe'].real_lock is not None
+    assert result['conv_probe'].real_lock.locked() is False
+
+
+def test_normal_chat_stream_assistant_append_exception_emits_error_not_complete(
+        temp_db, monkeypatch):
+    result = _run_normal_chat_stream(
+        temp_db, monkeypatch, {'assistant': 'raise'})
+
+    events = result['events']
+    assert any(event.get('type') == 'error' for event in events)
+    assert not any(event.get('type') == 'complete' for event in events)
+    assert result['fake_llm'].completion_calls == 1
+    assert result['append_calls'] == ['user', 'assistant']
+    assert result['pair_probe'].real_lock is not None
+    assert result['pair_probe'].real_lock.locked() is False
+    assert result['conv_probe'].real_lock is not None
+    assert result['conv_probe'].real_lock.locked() is False
+
+    check = result['session']()
+    try:
+        rows = check.query(Text).filter(
+            Text.conversation_id == result['conversation_id'],
+        ).order_by(Text.id.asc()).all()
+        assert [row.role for row in rows] == ['user']
+        assert rows[0].meta_info == {
+            'source': 'chat',
+            'status': 'failed',
+        }
+        assert check.query(Text).filter(
+            Text.conversation_id == result['conversation_id'],
+            Text.role == 'assistant',
+        ).count() == 0
+    finally:
+        check.close()
+
+
+def test_normal_chat_stream_normal_append_success_still_completes(
+        temp_db, monkeypatch):
+    result = _run_normal_chat_stream(temp_db, monkeypatch, {})
+
+    events = result['events']
+    assert any(event.get('type') == 'complete' for event in events)
+    assert not any(event.get('type') == 'error' for event in events)
+    assert result['fake_llm'].completion_calls == 1
+    assert result['append_calls'] == ['user', 'assistant']
+    assert result['pair_probe'].real_lock is not None
+    assert result['pair_probe'].real_lock.locked() is False
+    assert result['conv_probe'].real_lock is not None
+    assert result['conv_probe'].real_lock.locked() is False
+
+    check = result['session']()
+    try:
+        rows = check.query(Text).filter(
+            Text.conversation_id == result['conversation_id'],
+        ).order_by(Text.id.asc()).all()
+        assert [row.role for row in rows] == ['user', 'assistant']
+        assert rows[1].content == 'reply'
+    finally:
+        check.close()

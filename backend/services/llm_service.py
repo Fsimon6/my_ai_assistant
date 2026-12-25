@@ -137,17 +137,44 @@ class OpenAILikeLLM(BaseLLM):
                     stream=True
                 )
 
-                async for chunk in response:
-                    # 部分 OpenAI 兼容接口（如 DashScope）会在流末尾追加一个
-                    # 仅用于 usage 统计的结束帧，其 choices 为空列表；
-                    # 若直接取 choices[0] 会抛 IndexError: list index out of range。
-                    choices = getattr(chunk, 'choices', None)
-                    if not choices:
-                        continue
-                    delta = getattr(choices[0], 'delta', None)
-                    content = getattr(delta, 'content', None)
-                    if content:
-                        yield content
+                stream_error: Optional[BaseException] = None
+                try:
+                    async for chunk in response:
+                        # 部分 OpenAI 兼容接口（如 DashScope）会在流末尾追加一个
+                        # 仅用于 usage 统计的结束帧，其 choices 为空列表；
+                        # 若直接取 choices[0] 会抛 IndexError: list index out of range。
+                        choices = getattr(chunk, 'choices', None)
+                        if not choices:
+                            continue
+                        delta = getattr(choices[0], 'delta', None)
+                        content = getattr(delta, 'content', None)
+                        if content:
+                            yield content
+                except BaseException as stream_exc:
+                    # 显式记录本生成器内部正在向外传播的异常。不能使用
+                    # sys.exc_info()：调用方可能正处在自己的 except 块中，
+                    # 其异常上下文会泄漏到这里，导致正常完成被误判为异常退出。
+                    stream_error = stream_exc
+                    raise
+                finally:
+                    # 显式关闭当前 SDK 的 AsyncStream，避免外层 generator 被取消/关闭后
+                    # 仅依赖异步生成器最终化来释放 HTTP 连接。
+                    # getattr 也纳入清理异常保护：若 close 是抛异常的 property，
+                    # 不能让属性访问异常覆盖已经发生的 Provider/取消/GeneratorExit。
+                    try:
+                        close = getattr(response, 'close', None)
+                        if close is not None:
+                            await close()
+                    except Exception as close_exc:
+                        # 普通清理异常：正常结束时必须向外传播；已有原始异常
+                        # （Provider/CancelledError/GeneratorExit）时只记录，
+                        # 不覆盖原始异常。KeyboardInterrupt、SystemExit 等
+                        # BaseException 不在此捕获，不得被无条件吞掉。
+                        if stream_error is None:
+                            raise
+                        logger.warning(
+                            '关闭 LLM 流失败（保留原始异常）：%s: %s',
+                            type(close_exc).__name__, close_exc)
             else:
                 response = await self.client.chat.completions.create(
                     model=self.config.model,
