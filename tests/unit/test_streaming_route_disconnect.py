@@ -745,6 +745,249 @@ def test_normal_chat_clear_during_asgi_disconnect(temp_db, monkeypatch):
         check.close()
 
 
+class _FailingLockProbe:
+    def __init__(self, label):
+        self.label = label
+        self.getter_calls = 0
+        self.acquire_attempts = 0
+        self.acquired = 0
+        self.release_calls = 0
+        self.real_lock_released = False
+        self.injected_exception = False
+        self.real_lock = None
+
+
+class _FailingObservedLock:
+    def __init__(self, real_lock, probe):
+        self._real_lock = real_lock
+        self._probe = probe
+
+    async def acquire(self):
+        self._probe.acquire_attempts += 1
+        acquired = await self._real_lock.acquire()
+        self._probe.acquired += 1
+        return acquired
+
+    def release(self):
+        self._probe.release_calls += 1
+        self._real_lock.release()
+        self._probe.real_lock_released = not self._real_lock.locked()
+        self._probe.injected_exception = True
+        raise RuntimeError(
+            'synthetic %s lock release failure' % self._probe.label)
+
+
+def _install_failing_lock_probe(monkeypatch, module, attr, probe):
+    real_getter = getattr(module, attr)
+
+    def observed_getter(*args):
+        real_lock = real_getter(*args)
+        probe.getter_calls += 1
+        probe.real_lock = real_lock
+        return _FailingObservedLock(real_lock, probe)
+
+    monkeypatch.setattr(module, attr, observed_getter)
+
+
+def _prepare_normal_chat_db(session, user_id, character_name):
+    db = session()
+    try:
+        character = AICharacter(
+            name=character_name,
+            system_prompt='test',
+            user_id=user_id,
+            api_key=None,
+            model='test-model',
+            is_active=True,
+        )
+        db.add(character)
+        db.commit()
+        db.refresh(character)
+        conversation = Conversation(
+            user_id=user_id,
+            character_id=character.id,
+            title='',
+            texts=[],
+        )
+        db.add(conversation)
+        db.commit()
+        db.refresh(conversation)
+        return character.id, conversation.id
+    finally:
+        db.close()
+
+
+async def _run_normal_chat_disconnect(response, fake_llm):
+    request_seen = False
+    request_delivered = asyncio.Event()
+    start_sent = asyncio.Event()
+    disconnect_delivered = asyncio.Event()
+
+    async def receive():
+        nonlocal request_seen
+        if not request_seen:
+            request_seen = True
+            request_delivered.set()
+            return {
+                'type': 'http.request',
+                'body': b'',
+                'more_body': False,
+            }
+        await fake_llm.started.wait()
+        disconnect_delivered.set()
+        return {'type': 'http.disconnect'}
+
+    async def send(message):
+        if message['type'] == 'http.response.start':
+            start_sent.set()
+
+    task = asyncio.create_task(response(_scope(), receive, send))
+    try:
+        await asyncio.wait_for(request_delivered.wait(), timeout=5.0)
+        await asyncio.wait_for(start_sent.wait(), timeout=5.0)
+        await asyncio.wait_for(fake_llm.started.wait(), timeout=5.0)
+        await asyncio.wait_for(disconnect_delivered.wait(), timeout=5.0)
+        await asyncio.wait_for(task, timeout=5.0)
+    finally:
+        fake_llm.continue_event.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    return task, disconnect_delivered
+
+
+def test_normal_chat_route_conversation_lock_release_exception_still_releases_pair_lock(
+        temp_db, monkeypatch):
+    _engine, session = temp_db
+    user_id = 993005
+    character_id, conversation_id = _prepare_normal_chat_db(
+        session, user_id, 'case5a-character')
+
+    fake_llm = _BlockingChatLLM()
+    monkeypatch.setattr(llm_service, 'get_llm', lambda: fake_llm)
+
+    pair_probe = _LockProbe('pair', [])
+    conv_probe = _FailingLockProbe('conversation')
+    _install_lock_probe(
+        monkeypatch, main_mod, 'get_conversation_pair_lock', pair_probe)
+    _install_failing_lock_probe(
+        monkeypatch, main_mod, 'get_conversation_lock', conv_probe)
+
+    async def scenario():
+        response = await main_mod.speak_to_character_stream(
+            str(character_id),
+            main_mod.SpeakRequest(message='case5a', stream=True),
+            current_user=SimpleNamespace(id=user_id),
+        )
+        assert isinstance(response, main_mod._OwnedStreamingResponse)
+        task, disconnect_delivered = await _run_normal_chat_disconnect(
+            response, fake_llm)
+        return response, task, disconnect_delivered
+
+    response, task, disconnect_delivered = asyncio.run(scenario())
+
+    assert disconnect_delivered.is_set()
+    assert task.done()
+    assert task.cancelled() is False
+    assert task.exception() is None
+
+    assert response._close_state == 'SUCCEEDED'
+    assert response._owned_iterator.ag_frame is None
+
+    assert conv_probe.release_calls == 1
+    assert conv_probe.injected_exception is True
+    assert conv_probe.real_lock_released is True
+    assert conv_probe.real_lock is not None
+    assert conv_probe.real_lock.locked() is False
+
+    assert pair_probe.released == 1
+    assert pair_probe.real_lock is not None
+    assert pair_probe.real_lock.locked() is False
+
+    check = session()
+    try:
+        texts = check.query(Text).filter(
+            Text.conversation_id == conversation_id,
+        ).order_by(Text.id.asc()).all()
+        assert [row.role for row in texts] == ['user']
+        assert texts[0].meta_info == {
+            'source': 'chat',
+            'status': 'failed',
+        }
+        assert check.query(Text).filter(
+            Text.conversation_id == conversation_id,
+            Text.role == 'assistant',
+        ).count() == 0
+    finally:
+        check.close()
+
+
+def test_normal_chat_route_pair_lock_release_exception_is_swallowed(
+        temp_db, monkeypatch):
+    _engine, session = temp_db
+    user_id = 993006
+    character_id, conversation_id = _prepare_normal_chat_db(
+        session, user_id, 'case5b-character')
+
+    fake_llm = _BlockingChatLLM()
+    monkeypatch.setattr(llm_service, 'get_llm', lambda: fake_llm)
+
+    pair_probe = _FailingLockProbe('pair')
+    conv_probe = _LockProbe('conversation', [])
+    _install_failing_lock_probe(
+        monkeypatch, main_mod, 'get_conversation_pair_lock', pair_probe)
+    _install_lock_probe(
+        monkeypatch, main_mod, 'get_conversation_lock', conv_probe)
+
+    async def scenario():
+        response = await main_mod.speak_to_character_stream(
+            str(character_id),
+            main_mod.SpeakRequest(message='case5b', stream=True),
+            current_user=SimpleNamespace(id=user_id),
+        )
+        assert isinstance(response, main_mod._OwnedStreamingResponse)
+        task, disconnect_delivered = await _run_normal_chat_disconnect(
+            response, fake_llm)
+        return response, task, disconnect_delivered
+
+    response, task, disconnect_delivered = asyncio.run(scenario())
+
+    assert disconnect_delivered.is_set()
+    assert task.done()
+    assert task.cancelled() is False
+    assert task.exception() is None
+
+    assert response._close_state == 'SUCCEEDED'
+    assert response._owned_iterator.ag_frame is None
+
+    assert conv_probe.released == 1
+    assert conv_probe.real_lock is not None
+    assert conv_probe.real_lock.locked() is False
+
+    assert pair_probe.release_calls == 1
+    assert pair_probe.injected_exception is True
+    assert pair_probe.real_lock_released is True
+    assert pair_probe.real_lock is not None
+    assert pair_probe.real_lock.locked() is False
+
+    check = session()
+    try:
+        texts = check.query(Text).filter(
+            Text.conversation_id == conversation_id,
+        ).order_by(Text.id.asc()).all()
+        assert [row.role for row in texts] == ['user']
+        assert texts[0].meta_info == {
+            'source': 'chat',
+            'status': 'failed',
+        }
+        assert check.query(Text).filter(
+            Text.conversation_id == conversation_id,
+            Text.role == 'assistant',
+        ).count() == 0
+    finally:
+        check.close()
+
+
 def test_rag_query_route_asgi_disconnect_closes_owned_stream(monkeypatch):
     from backend.api.v1 import rag as rag_api
 
